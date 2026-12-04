@@ -886,6 +886,10 @@ int handler_import_share(const uint8_t *d) {
         source >= limit || target >= limit || block_slot >= limit) {
         return io_send_sw(SW_BAD_IMPORT);
     }
+    /* A starting point comes with its flags: without them it would be stored and never read. */
+    if (((d[74] & 1) == 0 && (source != 0 || target != 0)) || ((d[74] & 2) == 0 && block_slot != 0)) {
+        return io_send_sw(SW_BAD_IMPORT);
+    }
     /* A share already held in another slot would get a second record. */
     for (uint8_t i = 0; i < MAX_SHARES; i++) {
         if (i != d[0] && N_nv.shares[i].present == 1 &&

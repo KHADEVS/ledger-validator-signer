@@ -10,6 +10,7 @@ With --release, checks instead that a release build has no test command.
 - several keys in turn: each signs with its own key, also once the keys are kept in memory;
 - import of key shares, encrypted to the device and approved on its screen: what is tampered with
   is refused, the record starts where the import says, and three slots sign as 2 of 3;
+- the replacement of a device in a 2-of-3 set, with four devices: the order that is safe, and why;
 - restart: the slashing record and the imported shares survive a power cycle;
 - the daemon: the same API examples over HTTP, with the device behind it.
 
@@ -21,6 +22,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -678,6 +680,11 @@ def test_import():
     for name, blob in refused.items():
         check(f"import refused: {name}", emu.send(IMPORT_SHARE, blob)[1] == BAD_IMPORT)
     check("import refused: a short message", emu.send(IMPORT_SHARE, good[:-1])[1] == BAD_LENGTH)
+    # A starting point sent without its flags would be stored and never read.
+    for name, start in (("votes", dict(source=5, target=6, flags=2)), ("blocks", dict(block=100, flags=1)),
+                        ("votes and blocks", dict(source=5, target=6, block=100))):
+        check(f"import refused: a starting point for {name} without its flag",
+              emu.send(IMPORT_SHARE, seal_share(device_pub, 0, 1, group, shares[1], **start))[1] == BAD_IMPORT)
     check("import: nothing was stored by the refused ones", emu.send(ATTEST, vote(SLOT, root, 10, 11))[1] == BAD_KEY)
 
     emu.write(IMPORT_SHARE, good)
@@ -768,6 +775,104 @@ def test_import():
     check("import: its record too", emu.send(ATTEST, vote(SLOT + 1, root, 7, 9))[1] == SLASHABLE)
     check("import: and it signs the next vote", emu.send(ATTEST, vote(SLOT + 1, root, 9, 10))[1] == 0x9000)
     emu.stop()
+
+
+def test_replacement():
+    """Device C of a 2-of-3 set is replaced by a new device D: four devices, one share each.
+    A and B take their new shares first, D comes last and starts from what their screens showed."""
+    root = secrets.token_bytes(32)
+    secret = secrets.randbelow(curve_order - 1) + 1
+    group = G1_to_pubkey(multiply(G1, secret))
+    x, y = b"\x11" * 32, b"\x22" * 32  # two heads: the same target with each is a double vote
+
+    def split():
+        slope = secrets.randbelow(curve_order - 1) + 1
+        return {i: (secret + slope * i) % curve_order for i in (1, 2, 3)}
+
+    def start():
+        made = {}
+        for number, name in enumerate("ABCD"):
+            emu = Emulator(number=number)
+            assert emu.enable(root)[0] == 0x9000
+            emu.write(GET_IMPORT_KEY)
+            emu.choose("Approve")
+            made[name] = (emu, emu.answer()[0])
+        shares = split()
+        for name, index in (("A", 1), ("B", 2), ("C", 3)):
+            load(made[name], index, shares[index], source=5, target=6, block=100, flags=3)
+        return made
+
+    def load(holder, index, share, **point):
+        """Imports a share with a press, and gives the starting point as the screen shows it."""
+        emu, device_pub = holder
+        emu.write(IMPORT_SHARE, seal_share(device_pub, 0, index, group, share, **point))
+        seen = emu.choose("Approve")
+        assert emu.answer()[1] == 0x9000
+        return [int(n) for n in re.fullmatch(r"source(\d+),target(\d+),slot(\d+)",
+                                             plain(shown(seen, "Not before"))).groups()]
+
+    def ask(holder, source, target, head):
+        body = attestation(32 * target, 0, head, source, b"\3" * 32, target, b"\4" * 32)
+        sig, sw = holder[0].send(ATTEST, header(SLOT, b"\0\0\0\1", root) + body)
+        return sig, sw, sha(data_root(body), domain(b"\1\0\0\0", b"\0\0\0\1", root))
+
+    def signed(d, names, numbers, source, target, head):
+        """Both devices sign, and their two partial signatures give the key's signature."""
+        partial, answers, message = {}, [], None
+        for name, number in zip(names, numbers):
+            partial[number], sw, message = ask(d[name], source, target, head)
+            answers.append(sw)
+        return answers == [0x9000, 0x9000] and bls.Verify(group, message, combine(partial, numbers))
+
+    def unusable(d, names, numbers, source, target, head):
+        """Both devices sign, and what they give is not the key's signature."""
+        partial, answers, message = {}, [], None
+        for name, number in zip(names, numbers):
+            partial[number], sw, message = ask(d[name], source, target, head)
+            answers.append(sw)
+        return answers == [0x9000, 0x9000] and not bls.Verify(group, message, combine(partial, numbers))
+
+    def stop(d):
+        for emu, _ in d.values():
+            emu.stop()
+
+    # Why the order matters. D is given its share, starting at "the present epoch", while B still
+    # holds its old share. The old split still combines with C, and the result is a double vote.
+    # (Reported by Zealynx.)
+    d, new = start(), split()
+    load(d["D"], 3, new[3], source=7, target=8, block=300, flags=3)
+    load(d["A"], 1, new[1])
+    first = signed(d, "BC", (2, 3), 8, 10, x)
+    load(d["B"], 2, new[2])
+    second = signed(d, "AD", (1, 3), 8, 10, y)
+    check("replacement, wrong order: with D loaded before B has its new share, a double vote exists",
+          first and second)
+    stop(d)
+
+    # The right order. Before it, a host has A and C sign a vote far ahead while B is away.
+    d, new = start(), split()
+    check("replacement: before it, A and C sign a vote for target 1000 that B never sees",
+          signed(d, "AC", (1, 3), 8, 1000, x))
+    on_a = load(d["A"], 1, new[1])
+    check("replacement: between the two presses the old split still signs, here B and C",
+          signed(d, "BC", (2, 3), 1000, 1001, x))
+    on_b = load(d["B"], 2, new[2])
+    check("replacement: A's and B's screens show the records they keep",
+          on_a == [8, 1000, 100] and on_b == [1000, 1001, 100], f"{on_a} {on_b}")
+    check("replacement: once A and B have their new shares, C's share combines with neither",
+          unusable(d, "AC", (1, 3), 1000, 1002, y) and unusable(d, "BC", (2, 3), 1000, 1003, y))
+    point = [max(pair) for pair in zip(on_a, on_b)]
+    on_d = load(d["D"], 3, new[3], source=point[0], target=point[1], block=point[2], flags=3)
+    check("replacement: D's screen shows the higher of the two", on_d == [1000, 1001, 100], str(on_d))
+    refused = [ask(d["D"], source, target, y)[1] == SLASHABLE
+               for source, target in ((8, 10), (8, 1000), (1000, 1001), (999, 1004))]
+    check("replacement: D refuses every vote that could conflict with one of the old split",
+          all(refused), str(refused))
+    late_block = header(SLOT, b"\0\0\0\1", root) + le(100) + le(0) + secrets.token_bytes(96)
+    check("replacement: and a block at the slot it starts from", d["D"][0].send(BLOCK, late_block)[1] == SLASHABLE)
+    check("replacement: B and D sign the next vote for the key", signed(d, "BD", (2, 3), 1000, 1004, y))
+    check("replacement: A and D too", signed(d, "AD", (1, 3), 1000, 1005, y))
+    stop(d)
 
 
 def test_restart():
@@ -1076,6 +1181,7 @@ def main():
     emu.stop()
     test_restart()
     test_import()
+    test_replacement()
     test_before_approval()
     test_daemon()
     test_combiner()

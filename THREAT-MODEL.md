@@ -33,7 +33,24 @@ Does not have the device in hand, and does not know its PIN.
 | | The network is fixed by a choice made on the device's screen. A duty for another network is refused. | enabling tests |
 | Fee recipient | Set with a press, shown in full. A registration for another one is refused. The key in the registration is the device's own. | registration tests |
 | Exit | Asked on the screen every time, with the validator index and the epoch. | exit tests |
-| With 2-of-3 | Any two pairs of shares have one in common. Its record refuses the second, conflicting duty. Each share has its own record, and nothing is handed over between devices. | import tests, and three devices behind the combiner, with a takeover by another pair |
+| With 2-of-3 | Any two pairs of shares have one in common. Its record refuses the second, conflicting duty. Each share has its own record, and nothing is handed over between devices. | import tests, three devices behind the combiner with a takeover by another pair, and the replacement of a device with four |
+
+## Replacing a device
+
+Device C of a set A, B, C gives way to a new device D. A share must live on one device: with the same share on two, two pairs no longer have a device in common. So the key is split again, and the order matters:
+
+1. A takes its new share, then B, each in the slot of its old one. Each keeps its record, and its screen shows it under "Not before".
+2. Once both have their new shares, C's share combines with nothing, wherever C is. Until then it still does: a host that reaches C can have it sign with whichever of A and B still holds its old share.
+3. D takes its share last. Its starting point is the higher of what A's and B's screens showed, for the source, the target and the slot.
+
+A signature of the old split took two of A, B and C, so A or B made it and has it in its record, and what was signed between the two presses was signed by B. D starts above all of it. C is not needed, so the same steps serve when C is lost or dead. The validator keeps signing with A and B from the second press on.
+
+Two shortcuts are not safe:
+
+- **Giving D its share before A and B both have theirs.** B and C sign a vote on the old split, then A and D sign another for the same target on the new one, and no device has seen both. Reported by Zealynx; the test suite runs it and gets the double vote.
+- **Starting D from the present epoch and slot.** A host can have had two devices sign a vote ahead of the clock.
+
+The device refuses a starting point sent without its flags. With no starting point at all, the screen says "nothing signed yet".
 
 ## What the design trusts
 
@@ -42,7 +59,7 @@ Does not have the device in hand, and does not know its PIN.
 - **The build.** An operator installs the app by hand, so they must check that the binary is the one the source gives. Builds are meant to be reproducible; this is not set up yet.
 - **The recovery phrase.** A key derived from it can be restored on a second device, and two devices with the same key and separate records can sign a slashable pair. Threshold shares avoid this, as long as each share lives on one device.
 - **The machine where a key is split.** The whole key is there once, in clear, and so are the shares before they are sealed. It should be offline and wiped afterwards. A key generation between the devices would remove it; it is not written.
-- **The person who imports a share**, to compare the check of the import key, and to read the validator's key and the starting point on the screen. A starting point set too early lets the device sign again what the validator signed elsewhere.
+- **The person who imports a share**, to compare the check of the import key, and to read the validator's key and the starting point on the screen. A starting point set too early lets the device sign again what the validator signed elsewhere. When a device is replaced, the same person follows the order of the steps.
 
 ## What does not hold yet
 
@@ -53,7 +70,9 @@ Does not have the device in hand, and does not know its PIN.
 - **A slot can be given to another key.** The first key's record goes with it, and importing that key again later starts from what the new import says. It takes two presses on the device.
 - **The combiner and the daemons speak plain HTTP.** They hold no secret and can't make a device sign a root of their choice, but anyone on that network can ask for signatures of valid duties. They belong on a private network.
 - **A daemon or a combiner that lies** can do what a compromised host does with a single device, and no more: stop the signing, or have the devices vote for a head of its choice. It can't get a key, a slashable pair, an exit without a press or another fee recipient.
-- **Replacing a device has no written procedure.** A share must live on one device: with the same share on two, two pairs no longer have a device in common. So the key is split again, each device that stays takes its new share and keeps its record, and the new device starts from the present epoch and slot. A share of the old split then combines with nothing, and the device that left is of no use to anyone. These parts are tested; the steps for an operator are not written. The whole key is needed for the new split.
+- **Replacing a device is done by hand.** The steps are [above](#replacing-a-device), and the test suite runs them with four devices. No tool enforces their order yet, and the whole key is needed for the new split.
+- **A device takes a second share of a key it already holds**, in another slot, when the share's number differs. It would then keep both, each with its own record, and two shares sign alone. The test suite uses this to stand for three devices. A device that stays must take its new share in the slot of the old one; refusing the other case is not written.
+- **An update empties the device.** A new version of the app starts from an empty flash, and so does the app after an OS update, which installs every app again ([Ledger's documentation](https://developers.ledger.com/docs/device-app/explanation/memory/persistent-storage): the storage is filled from the app's file when it is loaded). The record, the shares and the import key go with it. A device of a 2-of-3 set is then a replaced one, and the same steps apply, one device at a time, while the two others sign. For a key derived on the device, a release build has no command to give the record back: not written. Ledger's wallet can save an app's storage before an OS update and put it back; the record is not kept there, because a copy that passes through the host and comes back later is a rollback.
 - **The device runs unlocked.** A locked Ledger answers no command: the SDK refuses them before the app sees them. So the device's automatic PIN lock has to be off while it signs, as for Tezos bakers. Whoever reaches the device can then press its buttons: approve an exit or a setting the host asks for, or close the app. They can't read a key. The PIN protects a device that is switched off, not one that signs. Locking the device when the app is closed is not written.
 - **Flash wear.** Every attestation writes one record. The number of writes the chip takes has not been measured.
 - **A device that waits for a press signs nothing else**, so a host can stall a validator by asking for exits. This costs liveness only.

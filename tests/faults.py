@@ -63,6 +63,8 @@ FAULTS = [
      "        }\n"),
     ("import: a share of zero or above the order is taken",
      "ret != CX_OK || diff >= 0 || cx_math_is_zero(g_import.secret, 32)", "ret != CX_OK"),
+    ("import: a starting point taken without its flags",
+     "((d[74] & 1) == 0 && (source != 0 || target != 0)) || ((d[74] & 2) == 0 && block_slot != 0)", "0"),
     ("import: the starting point is not stored", "        store_mark(MAX_KEYS + slot, &m);\n", ""),
     ("import: importing again lowers the record",
      "    if (N_nv.shares[d[0]].present == 1 &&\n        memcmp((const void *) N_nv.shares[d[0]].group_pk, d + 2, 48) == 0) {\n        mark_t old;",

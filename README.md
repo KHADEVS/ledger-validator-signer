@@ -28,6 +28,8 @@ An operator who already has a validator key splits it in three on a machine they
 
 The record of the slot starts at that point, as in an EIP-3076 import: an existing validator can't be made to sign again what it signed elsewhere. Importing the same share again never lowers its record. A slot signs every duty a derived key signs.
 
+To replace a device, the key is split again. The devices that stay take their new shares first, and the new one comes last, starting from the records the two others showed. The order matters: [THREAT-MODEL.md](THREAT-MODEL.md#replacing-a-device) says why.
+
 What the design trusts, and where it does not hold yet, is in [THREAT-MODEL.md](THREAT-MODEL.md).
 
 ## Duties
@@ -67,13 +69,14 @@ Today a daemon talks to the emulator over TCP, and to the other daemons over pla
 | Exit: reject and approve, what the screen shows. Registration: another fee recipient, gas limit or network is refused | this repository |
 | 2-of-3 threshold: the three pairs sign for the group key, one share does not | this repository |
 | Import of a share: 16 ways to tamper with it are refused, the screen shows what is imported, the record starts where the import says and never goes back, three slots sign a vote, a block and a RANDAO reveal as 2 of 3. After a new split of the key, the holders keep their records and a share of the old split combines with nothing | this repository |
+| Replacing a device of a 2-of-3 set, with four devices: once the two that stay have their new shares, the old device's share combines with neither. The new device starts from the records their screens showed, refuses every vote that could conflict with one of the old split, and signs the next one with either. The wrong order is run too, and gives a double vote | this repository |
 | Three devices with one share each, a daemon in front of each and a combiner: the API's examples are signed for the key, an exit needs a press on the devices, a wrong share is left out, one device down changes nothing, two down and nothing is signed. A takeover too: two devices sign a vote while the third is down, then the third is back and one of the two is gone, and the new pair is refused the vote that surrounds it and a second vote for the same target | [remote-signing-api](https://github.com/ethereum/remote-signing-api) |
 | Keys used in turn each sign with their own key | this repository |
 | The record and the shares survive a restart; double and surround votes are still refused | this repository |
 | The screen names the network, and the host can't swap it during the approval | this repository |
 | Nothing is signed before a network is enabled | this repository |
 
-`tests/faults.py` breaks the app on purpose, one fault at a time (26 of them), and checks that the suite notices each one.
+`tests/faults.py` breaks the app on purpose, one fault at a time (27 of them), and checks that the suite notices each one.
 
 Signatures are verified with [py_ecc](https://github.com/ethereum/py_ecc), apart from the emulator's own BLS code.
 
@@ -81,11 +84,11 @@ Gloas hashes an attestation another way ([EIP-7688](https://eips.ethereum.org/EI
 
 ## What is missing
 
-- **A physical device.** The emulator runs BLS on the host, and the app has not run on the chip. What is measured so far is the key derivation, through Ledger's Ethereum app, which computes a BLS public key for a path under `m/12381/3600` without a confirmation. On a Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture) as the Nano S Plus, at five path depths and five runs each: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command, one multiplication in G1 included. The signature itself, a hash to G2 and a multiplication in G2, is not timed yet, and neither is the flash wear. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159). An Ethereum validator's regular duties are two signatures per epoch. Timing the signature on a Nano S Plus comes before anything else.
+- **A physical device.** The emulator runs BLS on the host, and the app has not run on the chip. What is measured so far is the key derivation, through Ledger's Ethereum app, which computes a BLS public key for a path under `m/12381/3600` without a confirmation. On a Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture) as the Nano S Plus, at five path depths and five runs each: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command, one multiplication in G1 included. The signature itself, a hash to G2 and a multiplication in G2, is not timed yet, and neither is the flash wear. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159). An Ethereum validator's regular duties are two signatures per epoch. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. That is the load the timing has to fit. Timing the signature on a Nano S Plus comes before anything else.
 - **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do. The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
 - **Real validator clients.** The daemon passes the API's examples; no client has been run against it.
 - The Gloas payload duties.
-- EIP-3076 import and export for the keys derived on the device. A share brings its starting point with it; a derived key is new and has none.
+- EIP-3076 import and export for the keys derived on the device. A share brings its starting point with it; a derived key is new and has none. It is needed after an update too: a new version of the app, or an OS update, starts from an empty flash.
 - Creating the shares between the devices (a DKG), so that the key never exists whole. Today it is split on a machine the operator trusts.
 - The device can't check that a share belongs to the key it is imported for. A wrong one gives partial signatures that don't combine.
 - One fee recipient for all keys, where an operator may want one per key. A way to disable automatic signing, and flash wear levelling.
@@ -131,7 +134,7 @@ Without `TEST_BUILD=1` the test commands don't exist.
 | `31` | set the fee recipient and gas limit (asked on the device) | fee recipient 20, gas limit 8 |
 | `32` | builder registration | header with the genesis fork version, fee recipient 20, gas limit 8, timestamp 8 |
 | `33` | the key to encrypt a share to (its check is shown on the device) | |
-| `34` | import a share (asked on the device) | slot 1, share number 1, validator key 48, source 8, target 8, block slot 8, flags 1 (1: has voted, 2: has proposed), sender key 65, nonce 12, sealed share 32, tag 16 |
+| `34` | import a share (asked on the device) | slot 1, share number 1, validator key 48, source 8, target 8, block slot 8, flags 1 (1: has voted, 2: has proposed; a starting point without its flag is refused), sender key 65, nonce 12, sealed share 32, tag 16 |
 
 A key index from 32 to 35 names the slot of an imported share, and is used like any other key.
 
