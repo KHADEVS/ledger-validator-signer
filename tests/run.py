@@ -12,6 +12,8 @@ With --release, checks instead that a release build has no test command.
   is refused, the record starts where the import says, and three slots sign as 2 of 3;
 - the replacement of a device in a 2-of-3 set, with four devices: the order that is safe, and why;
 - restart: the slashing record and the imported shares survive a power cycle;
+- a key derived on the device, across an update that empties the app: it signs nothing until a
+  press starts it, the export of its record stops it, and only its own export starts it again;
 - the daemon: the same API examples over HTTP, with the device behind it.
 
 Environment: APP (the .elf), SPECULOS (the command), DATA (see fetch.sh), WORK (a scratch folder),
@@ -56,6 +58,9 @@ PUBKEY, ENABLE, ATTEST, BLOCK, MARK, IMPORT, RESET, SHARE = 0x06, 0x20, 0x21, 0x
 AGGREGATION_SLOT, RANDAO, SYNC_MESSAGE, SYNC_SELECTION = 0x27, 0x28, 0x29, 0x2A
 BEGIN, BITS, END, EXIT, SET_FEE, REGISTRATION = 0x2C, 0x2D, 0x2E, 0x30, 0x31, 0x32
 GET_IMPORT_KEY, IMPORT_SHARE, BAD_IMPORT = 0x33, 0x34, 0xB107
+START, EXPORT, RECORD, NOT_STARTED, STOPPED = 0x35, 0x36, 0x37, 0xB108, 0xB109
+# A recovery phrase that is not the emulator's own: the test phrase of BIP-39.
+OTHER_PHRASE = "abandon " * 11 + "about"
 SLOT = 32  # key numbers from here up are the slots of imported shares
 CONTRIBUTION = b"\2"
 BEFORE_ELECTRA, ELECTRA, GLOAS = 0, 1, 3  # how an aggregate is laid out and hashed
@@ -67,8 +72,11 @@ SEPOLIA = bytes.fromhex("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac0
 class Emulator:
     running = []
 
-    def __init__(self, fresh=True, number=0):
-        """`number`: several devices at once, each with its own ports and its own memory."""
+    def __init__(self, fresh=True, number=0, started=True, phrase=None):
+        """`number`: several devices at once, each with its own ports and its own memory.
+        `started`: a new device has its derived keys started at once, by the reset command of a
+        test build. Without it they wait for a press each, as in a release build.
+        `phrase`: another recovery phrase than the emulator's own."""
         self.work = WORK if number == 0 else f"{WORK}-{number}"
         self.apdu, self.api = 9999 - number, f"http://127.0.0.1:{5000 + number}"
         if fresh:
@@ -76,6 +84,7 @@ class Emulator:
         os.makedirs(self.work, exist_ok=True)
         args = [SPECULOS, "--display", "headless", "--model", "nanosp", "--apdu-port", str(self.apdu),
                 "--api-port", str(5000 + number), "--save-nvram"] + ([] if fresh else ["--load-nvram"])
+        args += ["--seed", phrase] if phrase else []
         self.log = open(f"{self.work}/speculos.log", "a")
         self.proc = subprocess.Popen(args + [APP], cwd=self.work, stdout=self.log, stderr=self.log)
         Emulator.running.append(self)
@@ -86,6 +95,8 @@ class Emulator:
             try:
                 self.sock = socket.create_connection(("127.0.0.1", self.apdu), timeout=60)
                 self.screen()
+                if fresh and started:
+                    self.send(RESET)
                 return
             except OSError:
                 continue
@@ -875,6 +886,137 @@ def test_replacement():
     stop(d)
 
 
+def test_record():
+    """A key derived on the device, across an update that empties the app's memory. The key is
+    started with a press, the export of its record stops it, and that export starts it again."""
+    root, key = secrets.token_bytes(32), 7
+    number = struct.pack(">I", key)
+    head = header(key, b"\0\0\0\1", root)
+
+    def block(slot):
+        return head + le(slot) + le(0) + secrets.token_bytes(96)
+
+    def nothing_signed(emu, why):
+        """A vote, a block, a duty that can't be slashed and an exit: all refused, for `why`."""
+        duties = ((ATTEST, vote(key, root, 900, 901)), (BLOCK, block(900)), (RANDAO, head + le(1)),
+                  (EXIT, head + bytes(16)))
+        return all(emu.send(ins, data)[1] == why for ins, data in duties)
+
+    def ask(emu, ins, data, choice="Approve"):
+        emu.write(ins, data)
+        for _ in range(100):  # the device derives a key before it shows anything
+            if "is ready" not in emu.screen():
+                break
+            time.sleep(0.1)
+        seen = emu.choose(choice)
+        out, sw = emu.answer()
+        return out, sw, seen
+
+    def record(seen):
+        """What an approval showed: its first screen, then the key, the votes and the blocks."""
+        return seen[0], shown(seen, "Key"), plain(shown(seen, "Votes")), plain(shown(seen, "Blocks"))
+
+    started = ("Start key / as new", str(key))
+    exported = ("Export record / and stop key", str(key))
+    imported = ("Import record / and start key", str(key))
+
+    def flipped(blob, at):
+        return blob[:at] + bytes([blob[at] ^ 1]) + blob[at + 1:]
+
+    emu = Emulator(started=False)
+    check("record: no export before a network is enabled", emu.send(EXPORT, number)[1] == NOT_ENABLED)
+    assert emu.enable(root)[0] == 0x9000
+    check("record: after an install, a derived key signs no duty", nothing_signed(emu, NOT_STARTED))
+    check("record: and it has nothing to export", emu.send(EXPORT, number)[1] == NOT_STARTED)
+    sw = ask(emu, START, number, "Reject")[1]
+    check("record: starting a key can be rejected, and it still signs nothing",
+          sw == DENIED and nothing_signed(emu, NOT_STARTED))
+    _, sw, seen = ask(emu, START, number)
+    check("record: a press starts the key as new, and the screen says that nothing was signed",
+          sw == 0x9000 and record(seen) == started + ("nonesigned", "nonesigned"), str(seen))
+    check("record: the key signs from there",
+          emu.send(ATTEST, vote(key, root, 10, 11))[1] == 0x9000 and emu.send(BLOCK, block(100))[1] == 0x9000)
+    check("record: another key is still not started",
+          emu.send(ATTEST, vote(key + 1, root, 10, 11))[1] == NOT_STARTED)
+    check("record: a started key is not started again", emu.send(START, number)[1] == BAD_KEY)
+
+    sw = ask(emu, EXPORT, number, "Reject")[1]
+    check("record: an export can be rejected, and the key keeps signing",
+          sw == DENIED and emu.send(ATTEST, vote(key, root, 11, 12))[1] == 0x9000)
+    first, sw, seen = ask(emu, EXPORT, number)
+    fields = (first[:4], first[4:52], first[52:84], first[84:85], first[85:93], first[93:101], first[101:109])
+    check("record: the export holds the key, the network and the record that the screen shows",
+          sw == 0x9000 and len(first) == 141 and record(seen) == exported + ("source11,target12", "slot100")
+          and fields == (number, emu.pubkey(key), root, b"\3", le(11), le(12), le(100)), str(seen))
+    check("record: once exported, the key signs no duty", nothing_signed(emu, STOPPED))
+    check("record: its state can be read", emu.send(MARK, number)[0][32:] == b"\2")
+    check("record: a stopped key is not started as new", emu.send(START, number)[1] == STOPPED)
+    again, sw, _ = ask(emu, EXPORT, number)
+    check("record: a stopped key gives the same export again", sw == 0x9000 and again == first)
+    emu.stop()
+    emu = Emulator(fresh=False)
+    check("record: the key is still stopped after a restart", nothing_signed(emu, STOPPED))
+
+    places = {"the key number": 3, "the validator's key": 20, "the flags": 84, "the source": 85,
+              "the target": 93, "the slot": 101, "the tag": 140}
+    for name, at in places.items():
+        check(f"record: an export with {name} changed is refused", emu.send(RECORD, flipped(first, at))[1] == BAD_IMPORT)
+    check("record: an export for another network is refused", emu.send(RECORD, flipped(first, 60))[1] == NOT_ENABLED)
+    check("record: a short export is refused", emu.send(RECORD, first[:-1])[1] == BAD_LENGTH)
+    check("record: nothing was taken from the refused ones", nothing_signed(emu, STOPPED))
+    sw = ask(emu, RECORD, first, "Reject")[1]
+    check("record: an import can be rejected, and the key stays stopped", sw == DENIED and nothing_signed(emu, STOPPED))
+    _, sw, seen = ask(emu, RECORD, first)
+    check("record: its own export starts the key again, the screen shows the record",
+          sw == 0x9000 and record(seen) == imported + ("source11,target12", "slot100"), str(seen))
+    check("record: what was signed before the export is still refused",
+          emu.send(ATTEST, vote(key, root, 11, 12))[1] == SLASHABLE and emu.send(BLOCK, block(100))[1] == SLASHABLE)
+    check("record: the next vote and the next block are signed",
+          emu.send(ATTEST, vote(key, root, 12, 13))[1] == 0x9000 and emu.send(BLOCK, block(101))[1] == 0x9000)
+    _, sw, seen = ask(emu, RECORD, first)
+    check("record: an older export given to the same install does not lower its record",
+          sw == 0x9000 and record(seen) == imported + ("source12,target13", "slot101")
+          and emu.send(ATTEST, vote(key, root, 12, 13))[1] == SLASHABLE, str(seen))
+    second, sw, _ = ask(emu, EXPORT, number)
+    assert sw == 0x9000, hex(sw)
+    emu.stop()
+
+    # An update: the app comes back with an empty memory, on the same recovery phrase.
+    emu = Emulator(started=False)
+    check("record: after an update, no export is taken before the network is enabled",
+          emu.send(RECORD, second)[1] == NOT_ENABLED)
+    assert emu.enable(root)[0] == 0x9000
+    check("record: after an update the key signs nothing", nothing_signed(emu, NOT_STARTED))
+    check("record: after an update, an export with its tag changed is still refused",
+          emu.send(RECORD, flipped(second, 139))[1] == BAD_IMPORT)
+    _, sw, seen = ask(emu, RECORD, second)
+    check("record: after an update the app takes its own export back",
+          sw == 0x9000 and record(seen) == imported + ("source12,target13", "slot101"), str(seen))
+    refused = [emu.send(ATTEST, vote(key, root, source, target))[1] == SLASHABLE
+               for source, target in ((12, 13), (11, 14), (10, 11))]
+    check("record: it refuses what the key signed before the update",
+          all(refused) and emu.send(BLOCK, block(101))[1] == SLASHABLE, str(refused))
+    check("record: and signs the next vote", emu.send(ATTEST, vote(key, root, 13, 14))[1] == 0x9000)
+    emu.stop()
+
+    other = Emulator(started=False, phrase=OTHER_PHRASE)
+    assert other.enable(root)[0] == 0x9000
+    check("record: a device with another recovery phrase refuses the export",
+          other.pubkey(key) != second[4:52] and other.send(RECORD, second)[1] == BAD_IMPORT)
+    other.stop()
+
+    # What the app can't see. After an update its memory is empty, so an export older than the
+    # last one is taken as well, and the vote signed after it is signed again. The screen shows
+    # the record it brings: the operator compares it with what the export screen showed.
+    emu = Emulator(started=False)
+    assert emu.enable(root)[0] == 0x9000
+    _, sw, seen = ask(emu, RECORD, first)
+    check("record: after an update an older export is taken too, and only its screen tells",
+          sw == 0x9000 and record(seen) == imported + ("source11,target12", "slot100")
+          and emu.send(ATTEST, vote(key, root, 12, 13))[1] == 0x9000, str(seen))
+    emu.stop()
+
+
 def test_restart():
     emu = Emulator()
     root = b"\x42" * 32
@@ -1142,8 +1284,9 @@ def test_combiner():
 
 
 def test_release():
-    """A release build has none of the test commands, and it takes a share only the sealed way."""
-    emu = Emulator()
+    """A release build has none of the test commands, it takes a share only the sealed way, and
+    a derived key waits for a press."""
+    emu = Emulator(started=False)
     root = secrets.token_bytes(32)
     check("the app answers", emu.send(ATTEST, vote(0, root, 0, 1))[1] == NOT_ENABLED)
     for name, ins, data in (("import", IMPORT, bytes(62)), ("reset", RESET, b""), ("share", SHARE, bytes(200))):
@@ -1161,6 +1304,11 @@ def test_release():
     emu.choose("Approve")
     check("a sealed share is taken once approved", emu.answer()[1] == 0x9000
           and emu.send(PUBKEY, struct.pack(">I", SLOT))[0] == group + b"\1")
+    assert emu.enable(root)[0] == 0x9000
+    check("a derived key signs nothing before a press starts it", emu.send(ATTEST, vote(0, root, 0, 1))[1] == NOT_STARTED)
+    emu.write(START, struct.pack(">I", 0))
+    emu.choose("Approve")
+    check("and it signs once started", emu.answer()[1] == 0x9000 and emu.send(ATTEST, vote(0, root, 0, 1))[1] == 0x9000)
     emu.stop()
 
 
@@ -1169,6 +1317,7 @@ def main():
         test_release()
         print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
         return bool(FAILED)
+    test_record()  # first: it starts from a device as it is installed
     emu = Emulator()
     test_enable(emu)
     test_swap_during_approval(emu)

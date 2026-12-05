@@ -35,6 +35,14 @@ int handler_get_pk(uint32_t key);
 int handler_get_import_key(void);
 int handler_import_share(const uint8_t *data);
 
+/* key 4 (big endian) | validator key 48 | genesis_validators_root 32 | flags 1 | source 8 | target 8 | block slot 8 | tag 32 */
+#define RECORD_BODY 109
+#define RECORD_SIZE (RECORD_BODY + 32)
+
+int handler_start_key(uint32_t key);
+int handler_export_record(uint32_t key);
+int handler_import_record(const uint8_t *data);
+
 #ifdef TEST_BUILD
 int handler_import_mark(const uint8_t *data);
 int handler_reset(void);

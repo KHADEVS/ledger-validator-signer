@@ -19,4 +19,11 @@ cx_err_t get_bls_sk(const uint32_t *path, uint8_t path_length, cx_ecfp_384_priva
 cx_err_t get_signing_sk(uint32_t key, cx_ecfp_384_private_key_t *sk);
 void forget_signing_sks(void);
 
+/*
+ * The key that tags the exported records of the key number `key`: m/12381/3600/key/1.
+ * EIP-2334 puts a validator's keys at m/12381/3600/i/0 and m/12381/3600/i/0/0, so no validator
+ * key is on this path. It comes from the seed, so the app finds it again after a reinstall.
+ */
+cx_err_t get_record_key(uint32_t key, uint8_t out[32]);
+
 #endif  // BLS_COMMON_H_

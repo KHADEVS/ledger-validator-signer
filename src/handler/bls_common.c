@@ -60,3 +60,19 @@ void forget_signing_sks(void) {
     explicit_bzero(g_sk, sizeof(g_sk));
     g_sk_known = 0;
 }
+
+cx_err_t get_record_key(uint32_t key, uint8_t out[32]) {
+    const uint32_t path[] = {PURPOSE, COIN_TYPE, key, 1};
+    cx_err_t ret;
+
+    if (key >= DERIVED_KEYS) {
+        return CX_INVALID_PARAMETER;
+    }
+    io_seproxyhal_io_heartbeat();
+    ret = os_derive_eip2333_no_throw(CX_CURVE_BLS12_381_G1, path, 4, out);
+    io_seproxyhal_io_heartbeat();
+    if (ret != CX_OK) {
+        explicit_bzero(out, 32);
+    }
+    return ret;
+}

@@ -7,6 +7,8 @@ pub const OK: u16 = 0x9000;
 pub const SLASHABLE: u16 = 0xB101;
 pub const NOT_ENABLED: u16 = 0xB102;
 pub const SETTING: u16 = 0xB106;
+pub const NOT_STARTED: u16 = 0xB108;
+pub const STOPPED: u16 = 0xB109;
 pub const DENIED: u16 = 0x6985;
 
 pub const PUBLIC_KEY: u8 = 0x06;

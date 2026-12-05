@@ -21,6 +21,9 @@ typedef enum {
     SIGN_REGISTRATION = 0x32,
     GET_IMPORT_KEY = 0x33,
     IMPORT_SHARE = 0x34,
+    START_KEY = 0x35,
+    EXPORT_RECORD = 0x36,
+    IMPORT_RECORD = 0x37,
 #ifdef TEST_BUILD
     TEST_IMPORT_MARK = 0x24,
     TEST_RESET = 0x25,

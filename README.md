@@ -15,6 +15,7 @@ The goal: getting root on the host gives an attacker neither the validator key n
 - **An exit needs a press every time.** The screen shows the validator index and the epoch.
 - **A builder registration is signed only for the fee recipient and gas limit approved on the device**, and the public key in it is the device's own, not one sent by the host.
 - **A key can be held as shares, one per device.** A share is imported encrypted to a key made inside the device, which shows what it imports and asks. Two devices of three then sign for the key, and a small combiner gives the validator client the key's signature. Any two pairs of devices have one in common, and that one refuses the conflicting vote.
+- **A derived key takes its record across an update.** A new version of the app, or an OS update, empties the app's memory. So on an install a derived key signs nothing until a press starts it as new, or until its record is imported. Exporting the record stops the key first, and the export carries a tag keyed from the seed: the app takes back only its own. The steps, and the case they don't cover, are in [THREAT-MODEL.md](THREAT-MODEL.md#updating-a-single-device).
 
 Keys are derived on the device at `m/12381/3600/i/0/0` ([EIP-2334](https://eips.ethereum.org/EIPS/eip-2334)). The app can't derive anything else. A key is derived once and stays in the secure element's memory while the app runs: on the chip the derivation takes about a second per level of the path ([measured](#what-is-missing)), too long to redo for every signature.
 
@@ -50,7 +51,7 @@ Not signed: deposits (signed once, when a key is created), full blocks from befo
 
 ## The daemon
 
-`daemon/` is a small Rust program: `GET /upcheck`, `GET /api/v1/eth2/publicKeys` and `POST /api/v1/eth2/sign/{key}`. It holds no key and decides nothing. It turns the JSON of a request into the fields the device asks for. A slashable duty comes back as `412`, as the API says.
+`daemon/` is a small Rust program: `GET /upcheck`, `GET /api/v1/eth2/publicKeys` and `POST /api/v1/eth2/sign/{key}`. It holds no key and decides nothing. It turns the JSON of a request into the fields the device asks for. A slashable duty comes back as `412`, as the API says. A derived key that is not started, or that was stopped by an export, comes back as `500` with the reason.
 
 For a key held as shares, each device's daemon gives a partial signature at `POST /partial/v1/eth2/sign/{key}` and lists its shares at `GET /api/v1/shares`. It does not offer such a key in `publicKeys`: a partial signature is of no use to a validator client. A daemon started with `--combine http://a:9000,http://b:9000,http://c:9000` holds no device. It serves the standard API, asks every signer at once, and answers with the key's signature once two of them have signed. When the request carries its signing root, a partial signature that is wrong is found and left out.
 
@@ -71,12 +72,13 @@ Today a daemon talks to the emulator over TCP, and to the other daemons over pla
 | Import of a share: 16 ways to tamper with it are refused, the screen shows what is imported, the record starts where the import says and never goes back, three slots sign a vote, a block and a RANDAO reveal as 2 of 3. After a new split of the key, the holders keep their records and a share of the old split combines with nothing | this repository |
 | Replacing a device of a 2-of-3 set, with four devices: once the two that stay have their new shares, the old device's share combines with neither. The new device starts from the records their screens showed, refuses every vote that could conflict with one of the old split, and signs the next one with either. The wrong order is run too, and gives a double vote | this repository |
 | Three devices with one share each, a daemon in front of each and a combiner: the API's examples are signed for the key, an exit needs a press on the devices, a wrong share is left out, one device down changes nothing, two down and nothing is signed. A takeover too: two devices sign a vote while the third is down, then the third is back and one of the two is gone, and the new pair is refused the vote that surrounds it and a second vote for the same target | [remote-signing-api](https://github.com/ethereum/remote-signing-api) |
+| A key derived on the device, across an update. It signs no duty until a press starts it. The export stops it, also after a restart. An export changed in any of 7 places, made for another network or made under another recovery phrase is refused. Its own export starts the key again, on the same install and after an update, and what was signed before is still refused. An older export does not lower the record of the install that made it. After an update it is taken, and a vote is signed twice: there the import screen is the only guard | this repository |
 | Keys used in turn each sign with their own key | this repository |
 | The record and the shares survive a restart; double and surround votes are still refused | this repository |
 | The screen names the network, and the host can't swap it during the approval | this repository |
 | Nothing is signed before a network is enabled | this repository |
 
-`tests/faults.py` breaks the app on purpose, one fault at a time (27 of them), and checks that the suite notices each one.
+`tests/faults.py` breaks the app on purpose, one fault at a time (34 of them), and checks that the suite notices each one.
 
 Signatures are verified with [py_ecc](https://github.com/ethereum/py_ecc), apart from the emulator's own BLS code.
 
@@ -88,7 +90,7 @@ Gloas hashes an attestation another way ([EIP-7688](https://eips.ethereum.org/EI
 - **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do. The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
 - **Real validator clients.** The daemon passes the API's examples; no client has been run against it.
 - The Gloas payload duties.
-- EIP-3076 import and export for the keys derived on the device. A share brings its starting point with it; a derived key is new and has none. It is needed after an update too: a new version of the app, or an OS update, starts from an empty flash.
+- EIP-3076 files for the keys derived on the device. The device exports a key's record and takes its own export back, which is what an update needs. Nothing yet writes that export as an EIP-3076 file or walks an operator through an update. A derived key that signed in another signer before, under the same recovery phrase, can't be given a starting point: the app can only start it as new.
 - Creating the shares between the devices (a DKG), so that the key never exists whole. Today it is split on a machine the operator trusts.
 - The device can't check that a share belongs to the key it is imported for. A wrong one gives partial signatures that don't combine.
 - One fee recipient for all keys, where an operator may want one per key. A way to disable automatic signing, and flash wear levelling.
@@ -122,7 +124,7 @@ Without `TEST_BUILD=1` the test commands don't exist.
 | `20` | enable automatic signing (asked on the device) | genesis_validators_root 32 |
 | `21` | attestation | header, AttestationData 128 |
 | `22` | block | header, BeaconBlockHeader 112 |
-| `23` | read a key's record | key 4 |
+| `23` | read a key's record, then one byte: for a derived key 0 not started, 1 signing, 2 stopped | key 4 |
 | `27` | aggregation slot | header, slot 8 |
 | `28` | RANDAO reveal | header, epoch 8 |
 | `29` | sync committee message | header, beacon_block_root 32 |
@@ -136,9 +138,13 @@ Without `TEST_BUILD=1` the test commands don't exist.
 | `33` | the key to encrypt a share to (its check is shown on the device) | |
 | `34` | import a share (asked on the device) | slot 1, share number 1, validator key 48, source 8, target 8, block slot 8, flags 1 (1: has voted, 2: has proposed; a starting point without its flag is refused), sender key 65, nonce 12, sealed share 32, tag 16 |
 
+| `35` | start a derived key as new (asked on the device) | key 4 |
+| `36` | export a derived key's record, and stop the key (asked on the device) | key 4. Answer: key 4, validator key 48, genesis_validators_root 32, flags 1 (1: has voted, 2: has proposed), source 8, target 8, block slot 8, tag 32 |
+| `37` | import a record exported under the same recovery phrase, and start the key (asked on the device) | the answer of `36`, unchanged |
+
 A key index from 32 to 35 names the slot of an imported share, and is used like any other key.
 
-Errors: `B101` slashable, `B102` network not enabled, `B103` unknown key or empty slot, `B104` busy, `B105` a duty in parts that does not hold together, `B106` not the approved fee recipient or gas limit, `B107` a share that does not decrypt or that the device can't hold.
+Errors: `B101` slashable, `B102` network not enabled, `B103` unknown key or empty slot, or a key already started, `B104` busy, `B105` a duty in parts that does not hold together, `B106` not the approved fee recipient or gas limit, `B107` a share that does not decrypt or that the device can't hold, or a record whose tag is not the device's, `B108` a derived key not started on this install, `B109` a key stopped by the export of its record.
 
 ## Licence
 

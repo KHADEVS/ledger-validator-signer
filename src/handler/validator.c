@@ -11,6 +11,9 @@
  * - Every other duty gets its own domain here, so none of them can come out as a block or a vote.
  * - A key share can be imported, encrypted to a key made in the device. The device shows what it
  *   imports and from which point it will sign, and asks. A slot then signs every duty like a key.
+ * - A key derived here signs nothing until it is started on the device. Exporting its record
+ *   stops it first, and the app takes back only an export that carries its own tag: this is how
+ *   a record crosses an update, which empties the app's memory.
  */
 
 #include <string.h>
@@ -65,7 +68,13 @@ typedef struct {
     uint8_t import_set;
     uint8_t import_sk[32]; /* the P-256 key that shares are encrypted to */
     share_t shares[MAX_SHARES];
+    uint8_t key_state[MAX_KEYS]; /* derived keys only; an install starts with KEY_NEW */
 } nv_t;
+
+/* A derived key on this install. A key never goes back to KEY_NEW. */
+#define KEY_NEW     0 /* signs nothing: the app can't tell a new key from one with a past */
+#define KEY_SIGNING 1
+#define KEY_STOPPED 2 /* its record was exported: signs nothing until that record comes back */
 
 const nv_t N_nv_real;
 #define N_nv (*(volatile nv_t *) PIC(&N_nv_real))
@@ -253,7 +262,10 @@ static int sign_root(uint32_t key, const uint8_t *share, const uint8_t root[32])
     return io_send_response_pointer(sig, sizeof(sig), SW_OK);
 }
 
-/* Reads key | version | genesis root, and refuses a key or a network not enabled. */
+/*
+ * Reads key | version | genesis root, and refuses a key or a network not enabled, and a derived
+ * key that was not started on this install or whose record was exported.
+ */
 static int check_duty(const uint8_t *d, uint32_t *key) {
     *key = U4BE(d, 0);
     if (*key >= SLOTS || (*key >= MAX_KEYS && N_nv.shares[*key - MAX_KEYS].present != 1)) {
@@ -261,6 +273,9 @@ static int check_duty(const uint8_t *d, uint32_t *key) {
     }
     if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, d + 8, 32) != 0) {
         return SW_NOT_ENABLED;
+    }
+    if (*key < MAX_KEYS && N_nv.key_state[*key] != KEY_SIGNING) {
+        return N_nv.key_state[*key] == KEY_STOPPED ? SW_STOPPED : SW_NOT_STARTED;
     }
     return 0;
 }
@@ -320,13 +335,18 @@ int handler_sign_block(const uint8_t *d) {
     return sign_root(key, NULL, root);
 }
 
+/* The record of a key, then one byte: the state of a derived key, or 1 for a slot with a share. */
 int handler_get_mark(uint32_t key) {
+    uint8_t out[offsetof(mark_t, check) + 1];
     mark_t m;
     if (key >= SLOTS) {
         return io_send_sw(SW_BAD_KEY);
     }
     load_mark(key, &m);
-    return io_send_response_pointer((const uint8_t *) &m, offsetof(mark_t, check), SW_OK);
+    memcpy(out, &m, offsetof(mark_t, check));
+    out[sizeof(out) - 1] =
+        key < MAX_KEYS ? N_nv.key_state[key] : N_nv.shares[key - MAX_KEYS].present;
+    return io_send_response_pointer(out, sizeof(out), SW_OK);
 }
 
 static void screen_action(const char *first, const char *second) {
@@ -992,8 +1012,245 @@ int handler_import_share(const uint8_t *d) {
     return 0;
 }
 
+/*
+ * A key derived on the device, across an update. A new version of the app, or an update of the
+ * OS, starts from an empty memory: the record is gone, and the key is the same. So:
+ * - an install signs nothing with a derived key until a person starts it as new, or its record
+ *   is imported;
+ * - the export of a record stops the key before the record leaves, as EIP-3076 asks (export only
+ *   once the signer has stopped): the copy the host holds is then the last word of this install;
+ * - an export carries a tag keyed from the seed, and the app takes back only its own.
+ * What the app can't see: after an update, an export older than the last one. Its screen shows
+ * the record it brings, to compare with what the export screen showed. (Design: Zealynx.)
+ */
+static struct {
+    uint32_t key;
+    mark_t mark;               /* the record shown: the one exported, or the one a key starts at */
+    uint8_t blob[RECORD_SIZE]; /* export: what leaves once the key is stopped */
+} g_record;
+
+/*
+ * At the press: is the key's record still the one the screen was made from? The SDK refuses
+ * commands while the device waits for a press, so nothing can have been signed meanwhile. Checked
+ * here too, so that what leaves or what is stored is always what was shown.
+ */
+static bool record_unchanged(void) {
+    mark_t now;
+    load_mark(g_record.key, &now);
+    return now.seq == g_record.mark.seq;
+}
+
+static void put_le64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t) (v >> (8 * i));
+    }
+}
+
+/* HMAC-SHA256 over a label and the fields of an export, with the key's own tagging key. */
+static cx_err_t record_tag(uint32_t key, const uint8_t *body, uint8_t tag[32]) {
+    static const char label[] = "ledger-validator-signer record export v1";
+    uint8_t k[32], msg[sizeof(label) - 1 + RECORD_BODY];
+    cx_err_t ret = get_record_key(key, k);
+    if (ret == CX_OK) {
+        memcpy(msg, label, sizeof(label) - 1);
+        memcpy(msg + sizeof(label) - 1, body, RECORD_BODY);
+        cx_hmac_sha256(k, sizeof(k), msg, sizeof(msg), tag, 32);
+    }
+    explicit_bzero(k, sizeof(k));
+    return ret;
+}
+
+/* The three fields of the screen: the key, its votes and its blocks. */
+static void show_record(uint32_t key, const mark_t *m) {
+    char *t = g_confirm_text[1];
+    size_t size = sizeof(g_confirm_text[1]);
+    strlcpy(g_confirm_title[0], "Key", sizeof(g_confirm_title[0]));
+    format_u64(g_confirm_text[0], sizeof(g_confirm_text[0]), key);
+    strlcpy(g_confirm_title[1], "Votes", sizeof(g_confirm_title[1]));
+    if (m->has_attestation) {
+        strlcpy(t, "source ", size);
+        format_u64(t + strlen(t), size - strlen(t), m->source);
+        strlcat(t, ", target ", size);
+        format_u64(t + strlen(t), size - strlen(t), m->target);
+    } else {
+        strlcpy(t, "none signed", size);
+    }
+    t = g_confirm_text[2];
+    strlcpy(g_confirm_title[2], "Blocks", sizeof(g_confirm_title[2]));
+    if (m->has_block) {
+        strlcpy(t, "slot ", size);
+        format_u64(t + strlen(t), size - strlen(t), m->block_slot);
+    } else {
+        strlcpy(t, "none signed", size);
+    }
+}
+
+static void start_choice(bool approved) {
+    if (!g_pending) {
+        return;
+    }
+    g_pending = false;
+    if (approved) {
+        uint8_t state = KEY_SIGNING;
+        nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    }
+    io_send_sw(approved ? SW_OK : SW_DENY);
+}
+
+/* A person says that the key is new: it signs from the record of this install, an empty one. */
+int handler_start_key(uint32_t key) {
+    mark_t m;
+    if (g_pending) {
+        return io_send_sw(SW_BUSY);
+    }
+    if (key >= MAX_KEYS || N_nv.key_state[key] == KEY_SIGNING) {
+        return io_send_sw(SW_BAD_KEY);
+    }
+    /* A stopped key comes back with its record, shown on the screen, and no other way. */
+    if (N_nv.key_state[key] == KEY_STOPPED) {
+        return io_send_sw(SW_STOPPED);
+    }
+    load_mark(key, &m);
+    g_record.key = key;
+    screen_action("Start key", "as new");
+    show_record(key, &m);
+    g_pending = true;
+    ui_confirm(3, start_choice);
+    return 0;
+}
+
+static void export_choice(bool approved) {
+    if (!g_pending) {
+        return;
+    }
+    g_pending = false;
+    if (!approved) {
+        io_send_sw(SW_DENY);
+        return;
+    }
+    if (!record_unchanged()) {
+        io_send_sw(SW_BUSY);
+        return;
+    }
+    /* The key stops before its record leaves, and the answer waits for the write. */
+    uint8_t state = KEY_STOPPED;
+    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    if (N_nv.key_state[g_record.key] != KEY_STOPPED) {
+        io_send_sw(SW_BAD_STATE);
+        return;
+    }
+    io_send_response_pointer(g_record.blob, RECORD_SIZE, SW_OK);
+}
+
+/* The record of a derived key, for the network that is enabled. Asked again while the key is
+ * stopped, it gives the same export: nothing was signed in between. */
+int handler_export_record(uint32_t key) {
+    mark_t m;
+    uint8_t *b = g_record.blob;
+    if (g_pending) {
+        return io_send_sw(SW_BUSY);
+    }
+    if (key >= MAX_KEYS) {
+        return io_send_sw(SW_BAD_KEY);
+    }
+    if (N_nv.enabled != 1) {
+        return io_send_sw(SW_NOT_ENABLED);
+    }
+    if (N_nv.key_state[key] == KEY_NEW) {
+        return io_send_sw(SW_NOT_STARTED);
+    }
+    load_mark(key, &m);
+    for (int i = 0; i < 4; i++) {
+        b[i] = (uint8_t) (key >> (8 * (3 - i)));
+    }
+    if (signing_pk(key, b + 4) != CX_OK) {
+        return io_send_sw(SW_BAD_STATE);
+    }
+    memcpy(b + 52, (const void *) N_nv.genesis_root, 32);
+    b[84] = (uint8_t) ((m.has_attestation ? 1 : 0) | (m.has_block ? 2 : 0));
+    put_le64(b + 85, m.source);
+    put_le64(b + 93, m.target);
+    put_le64(b + 101, m.block_slot);
+    if (record_tag(key, b, b + RECORD_BODY) != CX_OK) {
+        return io_send_sw(SW_BAD_STATE);
+    }
+    g_record.key = key;
+    g_record.mark = m;
+    screen_action("Export record", "and stop key");
+    show_record(key, &m);
+    g_pending = true;
+    ui_confirm(3, export_choice);
+    return 0;
+}
+
+static void record_choice(bool approved) {
+    if (!g_pending) {
+        return;
+    }
+    g_pending = false;
+    if (!approved) {
+        io_send_sw(SW_DENY);
+        return;
+    }
+    if (!record_unchanged()) {
+        io_send_sw(SW_BUSY);
+        return;
+    }
+    /* The record first: a write cut between the two leaves a key that does not sign. */
+    uint8_t state = KEY_SIGNING;
+    store_mark(g_record.key, &g_record.mark);
+    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    io_send_sw(SW_OK);
+}
+
+/* An export comes back: on the install that made it, or on the next one after an update. */
+int handler_import_record(const uint8_t *d) {
+    uint32_t key = U4BE(d, 0);
+    uint8_t tag[32], diff = 0;
+    mark_t old;
+    if (g_pending) {
+        return io_send_sw(SW_BUSY);
+    }
+    if (key >= MAX_KEYS || (d[84] & ~3) != 0) {
+        return io_send_sw(SW_BAD_IMPORT);
+    }
+    if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, d + 52, 32) != 0) {
+        return io_send_sw(SW_NOT_ENABLED);
+    }
+    if (record_tag(key, d, tag) != CX_OK) {
+        return io_send_sw(SW_BAD_STATE);
+    }
+    for (int i = 0; i < 32; i++) {
+        diff |= tag[i] ^ d[RECORD_BODY + i];
+    }
+    if (diff != 0) {
+        return io_send_sw(SW_BAD_IMPORT);
+    }
+    /* Never below what this install holds: here an older export can't lower the record. */
+    load_mark(key, &old);
+    g_record.mark = old;
+    if (d[84] & 1) {
+        uint64_t source = le64(d + 85), target = le64(d + 93);
+        g_record.mark.source = (old.has_attestation && old.source > source) ? old.source : source;
+        g_record.mark.target = (old.has_attestation && old.target > target) ? old.target : target;
+        g_record.mark.has_attestation = 1;
+    }
+    if (d[84] & 2) {
+        uint64_t slot = le64(d + 101);
+        g_record.mark.block_slot = (old.has_block && old.block_slot > slot) ? old.block_slot : slot;
+        g_record.mark.has_block = 1;
+    }
+    g_record.key = key;
+    screen_action("Import record", "and start key");
+    show_record(key, &g_record.mark);
+    g_pending = true;
+    ui_confirm(3, record_choice);
+    return 0;
+}
+
 #ifdef TEST_BUILD
-/* Test builds only: raise a record, and forget everything between two test cases. */
+/* Test builds only: raise a record, and forget everything between two test cases. The reset also
+ * starts every derived key, which a release build does one press at a time. */
 int handler_import_mark(const uint8_t *d) {
     uint32_t key = U4BE(d, 0);
     mark_t m;
@@ -1029,6 +1286,9 @@ int handler_reset(void) {
     for (int i = 0; i < MAX_SHARES; i++) {
         nvm_write((void *) &N_nv.shares[i], &none, sizeof(none));
     }
+    uint8_t started[MAX_KEYS];
+    memset(started, KEY_SIGNING, sizeof(started));
+    nvm_write((void *) N_nv.key_state, started, sizeof(started));
     forget_signing_sks();
     return io_send_sw(SW_OK);
 }

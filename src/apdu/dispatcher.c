@@ -96,6 +96,18 @@ int apdu_dispatcher(const command_t *cmd) {
             return size_is(cmd, IMPORT_SIZE) ? handler_import_share(cmd->data)
                                              : io_send_sw(SW_WRONG_DATA_LENGTH);
 
+        case START_KEY:
+            return size_is(cmd, 4) ? handler_start_key(U4BE(cmd->data, 0))
+                                   : io_send_sw(SW_WRONG_DATA_LENGTH);
+
+        case EXPORT_RECORD:
+            return size_is(cmd, 4) ? handler_export_record(U4BE(cmd->data, 0))
+                                   : io_send_sw(SW_WRONG_DATA_LENGTH);
+
+        case IMPORT_RECORD:
+            return size_is(cmd, RECORD_SIZE) ? handler_import_record(cmd->data)
+                                             : io_send_sw(SW_WRONG_DATA_LENGTH);
+
 #ifdef TEST_BUILD
         case TEST_IMPORT_MARK:
             return size_is(cmd, 62) ? handler_import_mark(cmd->data)

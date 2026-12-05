@@ -76,6 +76,24 @@ FAULTS = [
     ("import: a slot signs with the share of another slot",
      "memcpy(raw + 16, (const void *) N_nv.shares[key - MAX_KEYS].secret, 32);",
      "memcpy(raw + 16, (const void *) N_nv.shares[0].secret, 32);"),
+    ("derived key: signs without having been started",
+     "if (*key < MAX_KEYS && N_nv.key_state[*key] != KEY_SIGNING) {", "if (0) {"),
+    ("derived key: started without asking", "    g_pending = true;\n    ui_confirm(3, start_choice);",
+     "    g_pending = true;\n    start_choice(true);"),
+    ("derived key: keeps signing after its record was exported",
+     "    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);\n"
+     "    if (N_nv.key_state[g_record.key] != KEY_STOPPED) {\n"
+     "        io_send_sw(SW_BAD_STATE);\n"
+     "        return;\n"
+     "    }\n", "    (void) state;\n"),
+    ("derived key: record exported without asking", "    g_pending = true;\n    ui_confirm(3, export_choice);",
+     "    g_pending = true;\n    export_choice(true);"),
+    ("derived key: an export is taken without its tag being checked",
+     "    if (diff != 0) {\n        return io_send_sw(SW_BAD_IMPORT);\n    }\n", "    (void) diff;\n"),
+    ("derived key: an older export lowers the record",
+     "(old.has_attestation && old.target > target) ? old.target : target", "target"),
+    ("derived key: record imported without asking", "    g_pending = true;\n    ui_confirm(3, record_choice);",
+     "    g_pending = true;\n    record_choice(true);"),
 ]
 if os.environ.get("ONLY"):
     FAULTS = [f for f in FAULTS if os.environ["ONLY"] in f[0]]

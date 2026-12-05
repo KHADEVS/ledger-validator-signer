@@ -16,5 +16,11 @@
 #define SW_BAD_DUTY 0xB105
 /* A registration for another fee recipient or gas limit than the ones approved on the device. */
 #define SW_SETTING 0xB106
-/* A key share that does not decrypt, or that the device cannot hold. */
+/* A key share that does not decrypt, or that the device cannot hold. A record whose tag is not
+ * this device's. */
 #define SW_BAD_IMPORT 0xB107
+/* A key derived on the device that was not started on this install: a press starts it as new, or
+ * its record is imported. */
+#define SW_NOT_STARTED 0xB108
+/* A key whose record was exported. It signs again once that record is imported. */
+#define SW_STOPPED 0xB109
