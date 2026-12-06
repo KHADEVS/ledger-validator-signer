@@ -24,3 +24,5 @@
 #define SW_NOT_STARTED 0xB108
 /* A key whose record was exported. It signs again once that record is imported. */
 #define SW_STOPPED 0xB109
+/* A key whose record can't be read: no copy of it is valid. It signs no vote and no block. */
+#define SW_UNREADABLE 0xB10A

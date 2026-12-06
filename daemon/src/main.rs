@@ -23,6 +23,22 @@ const FIRST_SLOT: u32 = 32;
 const SLOTS: u32 = 4;
 /// An exit waits for a press on each device.
 const WAIT: Duration = Duration::from_secs(150);
+/// Capella's fork version on the networks the device shows by name: Mainnet, Hoodi and Sepolia,
+/// by genesis_validators_root.
+const CAPELLA: [(&str, [u8; 4]); 3] = [
+    (
+        "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+        [0x03, 0x00, 0x00, 0x00],
+    ),
+    (
+        "212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
+        [0x40, 0x00, 0x09, 0x10],
+    ),
+    (
+        "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078",
+        [0x90, 0x00, 0x00, 0x72],
+    ),
+];
 
 struct Config {
     device: String,
@@ -30,6 +46,8 @@ struct Config {
     keys: u32,
     /// For builder registrations, whose requests carry no fork data.
     genesis: Option<([u8; 4], [u8; 32])>,
+    /// Capella's fork version, for exits on a network that is not one of the three known ones.
+    capella: Option<[u8; 4]>,
     /// Addresses of the daemons that each hold a share. With them, this one holds no device.
     combine: Vec<String>,
     threshold: usize,
@@ -134,9 +152,28 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
         Ok((_, device::STOPPED)) => Err(Device(
             "this key is stopped: its record was exported, and it signs again once imported".into(),
         )),
+        Ok((_, device::UNREADABLE)) => Err(Device(
+            "the device can't read the record of this key: it signs no vote and no block".into(),
+        )),
         Ok((_, status)) => Err(Device(format!("the device answered {status:04X}"))),
         Err(e) => Err(Device(format!("no answer from the device: {e}"))),
     }
+}
+
+/// The fork version an exit is signed with. Since Deneb the chain checks every exit under
+/// Capella's version, whatever the fork of the day (EIP-7044). Some validator clients put that
+/// version in the request and others send the fork of the day and leave the rule to the signer,
+/// so it is never read from the request.
+fn exit_version(config: &Config, root: &[u8; 32]) -> Res<[u8; 4]> {
+    let root = hex::encode(root);
+    if let Some((_, version)) = CAPELLA.iter().find(|(known, _)| *known == root) {
+        return Ok(*version);
+    }
+    config.capella.ok_or_else(|| {
+        Bad("an exit is signed with Capella's fork version (EIP-7044): \
+             on this network, give it with --capella-fork-version"
+            .into())
+    })
 }
 
 fn sign(
@@ -248,7 +285,13 @@ fn sign(
         // The device shows the validator and the epoch, and waits for a press.
         "VOLUNTARY_EXIT" => {
             let m = &r["voluntary_exit"];
-            let mut duty = header(key, r, number(&m["epoch"], "epoch")?)?;
+            let root = sized::<32>(
+                &r["fork_info"]["genesis_validators_root"],
+                "genesis_validators_root",
+            )?;
+            let mut duty = key.to_be_bytes().to_vec();
+            duty.extend(exit_version(config, &root)?);
+            duty.extend(root);
             duty.extend(le(&m["epoch"], "epoch")?);
             duty.extend(le(&m["validator_index"], "validator_index")?);
             ask(device, device::EXIT, &duty)
@@ -565,6 +608,7 @@ fn arguments() -> Result<Config, String> {
         listen: "127.0.0.1:9000".into(),
         keys: 1,
         genesis: None,
+        capella: None,
         combine: Vec::new(),
         threshold: 2,
     };
@@ -601,6 +645,9 @@ fn arguments() -> Result<Config, String> {
             "--genesis-validators-root" => {
                 root = Some(<[u8; 32]>::try_from(fixed(32)?).expect("32 bytes"))
             }
+            "--capella-fork-version" => {
+                config.capella = Some(<[u8; 4]>::try_from(fixed(4)?).expect("4 bytes"))
+            }
             _ => return Err(format!("{name}: unknown option")),
         }
     }
@@ -619,5 +666,49 @@ fn main() {
     if let Err(why) = arguments().and_then(run) {
         eprintln!("{why}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(capella: Option<[u8; 4]>) -> Config {
+        Config {
+            device: String::new(),
+            listen: String::new(),
+            keys: 0,
+            genesis: None,
+            capella,
+            combine: Vec::new(),
+            threshold: 2,
+        }
+    }
+
+    #[test]
+    fn an_exit_is_signed_with_capella_s_version_on_the_known_networks() {
+        for (known, version) in CAPELLA {
+            let root: [u8; 32] = hex::decode(known).unwrap().try_into().unwrap();
+            assert_eq!(exit_version(&config(None), &root).ok(), Some(version));
+            // The option is for the other networks: here it changes nothing.
+            assert_eq!(
+                exit_version(&config(Some([9; 4])), &root).ok(),
+                Some(version)
+            );
+        }
+        let mainnet: [u8; 32] = hex::decode(CAPELLA[0].0).unwrap().try_into().unwrap();
+        assert_eq!(
+            exit_version(&config(None), &mainnet).ok(),
+            Some([3, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn on_another_network_an_exit_needs_the_option() {
+        assert!(matches!(exit_version(&config(None), &[7; 32]), Err(Bad(_))));
+        assert_eq!(
+            exit_version(&config(Some([1, 2, 3, 4])), &[7; 32]).ok(),
+            Some([1, 2, 3, 4])
+        );
     }
 }

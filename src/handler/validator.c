@@ -3,8 +3,9 @@
  *
  * - The signing root is computed here from the duty's fields. The host never gives a root.
  * - The slashing record (EIP-3076, minimal strategy) is written to flash before the signature
- *   is made. Two records per key alternate, so a write cut by a power loss leaves the previous
- *   record readable, and the signature was not made yet.
+ *   is made. It has two copies, each on a flash page of its own, and a write goes over the older
+ *   one: a write cut by a power loss leaves the latest copy readable, and the signature was not
+ *   made yet. A key with no copy left to read signs no vote and no block.
  * - Automatic signing has to be enabled on the device, for one network that it shows.
  * - A voluntary exit needs a press each time. A builder registration is signed only for the fee
  *   recipient and gas limit that were approved on the device.
@@ -59,24 +60,58 @@ typedef struct {
     uint8_t group_pk[48]; /* the validator's public key */
 } share_t;
 
+/*
+ * The flash is written a page at a time: 512 bytes on the Nano S Plus, the Flex and the Stax, 256
+ * on the Nano X (PAGE_SIZE in the SDK's linker scripts). A write cut by a power loss can leave
+ * its whole page unreadable, with everything else that the page holds. So whatever is written at
+ * a moment of its own has pages to itself: the settings, the import key, the states of the
+ * derived keys, each share, and each of the two copies of each record.
+ */
+#define FLASH_PAGE 512
+
 typedef struct {
-    uint8_t enabled;
-    uint8_t genesis_root[32];
-    uint8_t fee_set;
-    uint8_t fee[28]; /* fee recipient 20 | gas limit 8, little endian */
-    mark_t marks[SLOTS][2];
-    uint8_t import_set;
-    uint8_t import_sk[32]; /* the P-256 key that shares are encrypted to */
-    share_t shares[MAX_SHARES];
-    uint8_t key_state[MAX_KEYS]; /* derived keys only; an install starts with KEY_NEW */
+    union {
+        struct {
+            uint8_t enabled;
+            uint8_t genesis_root[32];
+            uint8_t fee_set;
+            uint8_t fee[28]; /* fee recipient 20 | gas limit 8, little endian */
+        };
+        uint8_t settings_page[FLASH_PAGE];
+    };
+    union {
+        struct {
+            uint8_t import_set;
+            uint8_t import_sk[32]; /* the P-256 key that shares are encrypted to */
+        };
+        uint8_t import_page[FLASH_PAGE];
+    };
+    union {
+        uint8_t key_state[MAX_KEYS]; /* derived keys only; an install starts with KEY_NEW */
+        uint8_t state_page[FLASH_PAGE];
+    };
+    union {
+        share_t share;
+        uint8_t page[FLASH_PAGE];
+    } shares[MAX_SHARES];
+    union {
+        mark_t mark;
+        uint8_t page[FLASH_PAGE];
+    } marks[SLOTS][2];
 } nv_t;
+
+#define NV_PAGES (3 + MAX_SHARES + 2 * SLOTS)
+_Static_assert(offsetof(nv_t, shares) == 3 * FLASH_PAGE, "settings, import key, states");
+_Static_assert(sizeof(((nv_t *) 0)->shares[0]) == FLASH_PAGE, "a page for each share");
+_Static_assert(sizeof(((nv_t *) 0)->marks[0][0]) == FLASH_PAGE, "a page for each copy");
+_Static_assert(sizeof(nv_t) == NV_PAGES * FLASH_PAGE, "nothing between the pages");
 
 /* A derived key on this install. A key never goes back to KEY_NEW. */
 #define KEY_NEW     0 /* signs nothing: the app can't tell a new key from one with a past */
 #define KEY_SIGNING 1
 #define KEY_STOPPED 2 /* its record was exported: signs nothing until that record comes back */
 
-const nv_t N_nv_real;
+const nv_t N_nv_real __attribute__((aligned(FLASH_PAGE)));
 #define N_nv (*(volatile nv_t *) PIC(&N_nv_real))
 
 static uint8_t g_pending_root[32];
@@ -138,22 +173,54 @@ static uint32_t check_of(const mark_t *m) {
     return h;
 }
 
-/* Latest valid record of a key. A key never used has seq 0 and no flags. */
-static void load_mark(uint32_t key, mark_t *out) {
-    mark_t m;
-    memset(out, 0, sizeof(*out));
-    for (int i = 0; i < 2; i++) {
-        memcpy(&m, (const void *) &N_nv.marks[key][i], sizeof(m));
-        if (m.seq > out->seq && m.check == check_of(&m)) {
-            *out = m;
-        }
+/* A copy never written, as an install leaves it. */
+static bool mark_is_blank(const mark_t *m) {
+    const uint8_t *p = (const uint8_t *) m;
+    uint8_t any = 0;
+    for (size_t i = 0; i < sizeof(*m); i++) {
+        any |= p[i];
     }
+    return any == 0;
 }
 
+/*
+ * Latest valid record of a key. A key never used has two blank copies: seq 0 and no flags.
+ *
+ * False when a copy can't be read and no copy is valid. The record is then lost, and the key is
+ * not taken for a new one: it would sign again what it has signed. One write cut short does not
+ * give this, since the other copy is on a page of its own and stays as it was.
+ */
+static bool load_mark(uint32_t key, mark_t *out) {
+    mark_t m;
+    bool unreadable = false;
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < 2; i++) {
+        memcpy(&m, (const void *) &N_nv.marks[key][i].mark, sizeof(m));
+        if (m.seq != 0 && m.check == check_of(&m)) {
+            if (m.seq > out->seq) {
+                *out = m;
+            }
+        } else if (!mark_is_blank(&m)) {
+            unreadable = true;
+        }
+    }
+    return out->seq != 0 || !unreadable;
+}
+
+/* Written over the older copy: the latest one is on another page, and a cut write leaves it. */
 static void store_mark(uint32_t key, mark_t *m) {
     m->seq += 1;
     m->check = check_of(m);
-    nvm_write((void *) &N_nv.marks[key][m->seq % 2], m, sizeof(*m));
+    nvm_write((void *) &N_nv.marks[key][m->seq % 2].mark, m, sizeof(*m));
+}
+
+/* Both copies blank: the record of a key never used. */
+static void clear_marks(uint32_t key) {
+    mark_t blank;
+    memset(&blank, 0, sizeof(blank));
+    for (int i = 0; i < 2; i++) {
+        nvm_write((void *) &N_nv.marks[key][i].mark, &blank, sizeof(blank));
+    }
 }
 
 static void hash2(const uint8_t a[32], const uint8_t b[32], uint8_t out[32]) {
@@ -242,7 +309,7 @@ static int sign_root(uint32_t key, const uint8_t *share, const uint8_t root[32])
             explicit_bzero(raw, sizeof(raw));
         } else if (key >= MAX_KEYS) {
             memset(raw, 0, 16);
-            memcpy(raw + 16, (const void *) N_nv.shares[key - MAX_KEYS].secret, 32);
+            memcpy(raw + 16, (const void *) N_nv.shares[key - MAX_KEYS].share.secret, 32);
             ret = cx_ecfp_init_private_key_no_throw(CX_CURVE_BLS12_381_G1,
                                                     raw,
                                                     sizeof(raw),
@@ -268,7 +335,7 @@ static int sign_root(uint32_t key, const uint8_t *share, const uint8_t root[32])
  */
 static int check_duty(const uint8_t *d, uint32_t *key) {
     *key = U4BE(d, 0);
-    if (*key >= SLOTS || (*key >= MAX_KEYS && N_nv.shares[*key - MAX_KEYS].present != 1)) {
+    if (*key >= SLOTS || (*key >= MAX_KEYS && N_nv.shares[*key - MAX_KEYS].share.present != 1)) {
         return SW_BAD_KEY;
     }
     if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, d + 8, 32) != 0) {
@@ -291,7 +358,9 @@ int handler_sign_attestation(const uint8_t *d, const uint8_t *share) {
     const uint8_t *a = d + DUTY_HEADER;
     uint64_t source = le64(a + 48), target = le64(a + 88);
 
-    load_mark(key, &m);
+    if (!load_mark(key, &m)) {
+        return io_send_sw(SW_UNREADABLE);
+    }
     if (source > target) {
         return io_send_sw(SW_SLASHABLE);
     }
@@ -319,7 +388,9 @@ int handler_sign_block(const uint8_t *d) {
     const uint8_t *h = d + DUTY_HEADER; /* slot 8 | proposer 8 | parent 32 | state 32 | body 32 */
     uint64_t slot = le64(h);
 
-    load_mark(key, &m);
+    if (!load_mark(key, &m)) {
+        return io_send_sw(SW_UNREADABLE);
+    }
     if (m.has_block && slot <= m.block_slot) {
         return io_send_sw(SW_SLASHABLE);
     }
@@ -342,10 +413,12 @@ int handler_get_mark(uint32_t key) {
     if (key >= SLOTS) {
         return io_send_sw(SW_BAD_KEY);
     }
-    load_mark(key, &m);
+    if (!load_mark(key, &m)) {
+        return io_send_sw(SW_UNREADABLE);
+    }
     memcpy(out, &m, offsetof(mark_t, check));
     out[sizeof(out) - 1] =
-        key < MAX_KEYS ? N_nv.key_state[key] : N_nv.shares[key - MAX_KEYS].present;
+        key < MAX_KEYS ? N_nv.key_state[key] : N_nv.shares[key - MAX_KEYS].share.present;
     return io_send_response_pointer(out, sizeof(out), SW_OK);
 }
 
@@ -713,7 +786,7 @@ int handler_set_fee(const uint8_t *d) {
 /* The validator's public key: derived here, or the one a share was imported for. */
 static cx_err_t signing_pk(uint32_t key, uint8_t pk[48]) {
     if (key >= MAX_KEYS) {
-        memcpy(pk, (const void *) N_nv.shares[key - MAX_KEYS].group_pk, 48);
+        memcpy(pk, (const void *) N_nv.shares[key - MAX_KEYS].share.group_pk, 48);
         return CX_OK;
     }
     return derive_signing_pk(key, pk);
@@ -758,11 +831,11 @@ int handler_get_pk(uint32_t key) {
     if (key < MAX_KEYS) {
         return handler_get_signing_pk(key);
     }
-    if (key >= SLOTS || N_nv.shares[key - MAX_KEYS].present != 1) {
+    if (key >= SLOTS || N_nv.shares[key - MAX_KEYS].share.present != 1) {
         return io_send_sw(SW_BAD_KEY);
     }
-    memcpy(out, (const void *) N_nv.shares[key - MAX_KEYS].group_pk, 48);
-    out[48] = N_nv.shares[key - MAX_KEYS].index;
+    memcpy(out, (const void *) N_nv.shares[key - MAX_KEYS].share.group_pk, 48);
+    out[48] = N_nv.shares[key - MAX_KEYS].share.index;
     return io_send_response_pointer(out, sizeof(out), SW_OK);
 }
 
@@ -856,11 +929,10 @@ static void import_choice(bool approved) {
         const uint8_t *h = g_import.header;
         uint8_t slot = h[0], flag = 0;
         share_t s;
-        mark_t m, zero[2];
+        mark_t m;
         /* The slot is empty while it is rewritten. Its record starts where the import says. */
-        nvm_write((void *) &N_nv.shares[slot].present, &flag, 1);
-        memset(zero, 0, sizeof(zero));
-        nvm_write((void *) &N_nv.marks[MAX_KEYS + slot], zero, sizeof(zero));
+        nvm_write((void *) &N_nv.shares[slot].share.present, &flag, 1);
+        clear_marks(MAX_KEYS + slot);
         memset(&m, 0, sizeof(m));
         m.has_attestation = h[74] & 1;
         m.has_block = (h[74] >> 1) & 1;
@@ -872,10 +944,10 @@ static void import_choice(bool approved) {
         s.index = h[1];
         memcpy(s.secret, g_import.secret, sizeof(s.secret));
         memcpy(s.group_pk, h + 2, sizeof(s.group_pk));
-        nvm_write((void *) &N_nv.shares[slot], &s, sizeof(s));
+        nvm_write((void *) &N_nv.shares[slot].share, &s, sizeof(s));
         explicit_bzero(&s, sizeof(s));
         flag = 1;
-        nvm_write((void *) &N_nv.shares[slot].present, &flag, 1);
+        nvm_write((void *) &N_nv.shares[slot].share.present, &flag, 1);
     }
     explicit_bzero(&g_import, sizeof(g_import));
     io_send_sw(approved ? SW_OK : SW_DENY);
@@ -912,9 +984,9 @@ int handler_import_share(const uint8_t *d) {
     }
     /* A share already held in another slot would get a second record. */
     for (uint8_t i = 0; i < MAX_SHARES; i++) {
-        if (i != d[0] && N_nv.shares[i].present == 1 &&
-            N_nv.shares[i].index == d[1] &&
-            memcmp((const void *) N_nv.shares[i].group_pk, d + 2, 48) == 0) {
+        if (i != d[0] && N_nv.shares[i].share.present == 1 &&
+            N_nv.shares[i].share.index == d[1] &&
+            memcmp((const void *) N_nv.shares[i].share.group_pk, d + 2, 48) == 0) {
             return io_send_sw(SW_BAD_IMPORT);
         }
     }
@@ -960,10 +1032,12 @@ int handler_import_share(const uint8_t *d) {
     memcpy(g_import.header, d, IMPORT_HEADER);
 
     /* The same key in the same slot keeps the higher of the two records. */
-    if (N_nv.shares[d[0]].present == 1 &&
-        memcmp((const void *) N_nv.shares[d[0]].group_pk, d + 2, 48) == 0) {
+    if (N_nv.shares[d[0]].share.present == 1 &&
+        memcmp((const void *) N_nv.shares[d[0]].share.group_pk, d + 2, 48) == 0) {
         mark_t old;
-        load_mark(MAX_KEYS + d[0], &old);
+        /* A record that can't be read has nothing to keep: the slot then starts where the import
+         * says, as on a new device, and the screen shows that point. */
+        (void) load_mark(MAX_KEYS + d[0], &old);
         if (old.has_attestation) {
             source = old.source > source || !(d[74] & 1) ? old.source : source;
             target = old.target > target || !(d[74] & 1) ? old.target : target;
@@ -1036,7 +1110,8 @@ static struct {
  */
 static bool record_unchanged(void) {
     mark_t now;
-    load_mark(g_record.key, &now);
+    /* A record that can't be read has seq 0, here as when the screen was made. */
+    (void) load_mark(g_record.key, &now);
     return now.seq == g_record.mark.seq;
 }
 
@@ -1110,7 +1185,9 @@ int handler_start_key(uint32_t key) {
     if (N_nv.key_state[key] == KEY_STOPPED) {
         return io_send_sw(SW_STOPPED);
     }
-    load_mark(key, &m);
+    if (!load_mark(key, &m)) {
+        return io_send_sw(SW_UNREADABLE);
+    }
     g_record.key = key;
     screen_action("Start key", "as new");
     show_record(key, &m);
@@ -1159,7 +1236,9 @@ int handler_export_record(uint32_t key) {
     if (N_nv.key_state[key] == KEY_NEW) {
         return io_send_sw(SW_NOT_STARTED);
     }
-    load_mark(key, &m);
+    if (!load_mark(key, &m)) {
+        return io_send_sw(SW_UNREADABLE);
+    }
     for (int i = 0; i < 4; i++) {
         b[i] = (uint8_t) (key >> (8 * (3 - i)));
     }
@@ -1226,8 +1305,9 @@ int handler_import_record(const uint8_t *d) {
     if (diff != 0) {
         return io_send_sw(SW_BAD_IMPORT);
     }
-    /* Never below what this install holds: here an older export can't lower the record. */
-    load_mark(key, &old);
+    /* Never below what this install holds: here an older export can't lower the record. If that
+     * record can't be read, the export is all there is, as after an update. */
+    (void) load_mark(key, &old);
     g_record.mark = old;
     if (d[84] & 1) {
         uint64_t source = le64(d + 85), target = le64(d + 93);
@@ -1260,7 +1340,7 @@ int handler_import_mark(const uint8_t *d) {
     if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, d + 30, 32) != 0) {
         return io_send_sw(SW_NOT_ENABLED);
     }
-    load_mark(key, &m);
+    (void) load_mark(key, &m);
     uint64_t slot = le64(d + 6), source = le64(d + 14), target = le64(d + 22);
     if (d[4]) {
         m.block_slot = (m.has_block && m.block_slot > slot) ? m.block_slot : slot;
@@ -1276,15 +1356,13 @@ int handler_import_mark(const uint8_t *d) {
 }
 
 int handler_reset(void) {
-    mark_t zero[2];
     share_t none;
-    memset(zero, 0, sizeof(zero));
     memset(&none, 0, sizeof(none));
     for (int i = 0; i < SLOTS; i++) {
-        nvm_write((void *) &N_nv.marks[i], zero, sizeof(zero));
+        clear_marks(i);
     }
     for (int i = 0; i < MAX_SHARES; i++) {
-        nvm_write((void *) &N_nv.shares[i], &none, sizeof(none));
+        nvm_write((void *) &N_nv.shares[i].share, &none, sizeof(none));
     }
     uint8_t started[MAX_KEYS];
     memset(started, KEY_SIGNING, sizeof(started));

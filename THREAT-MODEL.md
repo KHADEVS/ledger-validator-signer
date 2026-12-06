@@ -28,7 +28,7 @@ Does not have the device in hand, and does not know its PIN.
 | A derived key's record crosses an update | On an install, a derived key signs nothing until a press starts it as new or its record is imported. The export stops the key before the record leaves, and carries a tag keyed from the seed. The app takes back only its own export, and never lowers the record it holds. | record tests: an update, another recovery phrase, 7 ways to tamper |
 | No slashable signature | The device parses the duty and computes the signing root. There is no command that signs a given root. | `a root given by the host is never signed` |
 | | The record is checked and written to flash before the signature is made. | EIP-3076 interchange tests, 38 cases |
-| | Two records alternate per key, with a counter and a checksum. A write cut short leaves the older one valid. | restart test (a power cut during the write is not tested) |
+| | A record has two copies, each with a counter and a checksum, each on a flash page of its own. A write goes over the older copy, so a write cut short can spoil only that one. With no copy left to read, a key signs no vote and no block. | power cut tests, on the damage Ledger's SDK describes; no power was cut on a chip |
 | | The record lives in the device's flash. The host has no command to lower or erase it in a release build. | `--release` test |
 | | Every other duty is signed under a domain the device sets, different from the block and attestation domains. | API examples, per duty |
 | | The network is fixed by a choice made on the device's screen. A duty for another network is refused. | enabling tests |
@@ -72,9 +72,27 @@ What it does not cover:
 - **A second device with the same recovery phrase** takes the export too. This is the phrase's weakness, listed below.
 - **Shares.** A slot has no export: its device is replaced, with the steps above.
 
+## A write cut by a power loss
+
+The attacker can cut the power at any moment, so also in the middle of a write to flash. The chip writes its flash a page at a time, 512 bytes on a Nano S Plus ([PAGE_SIZE](https://github.com/LedgerHQ/ledger-secure-sdk/blob/API_LEVEL_26/target/nanos2/script.ld#L32) in the SDK). Ledger's own SDK says what a write that is interrupted can leave: a mix of old and new bytes, and damage to the other values of the same page ([nvm.rs](https://github.com/LedgerHQ/ledger-device-rust-sdk/blob/3524ed78047d717e9bfd5d93f1287d580281704b/ledger_device_sdk/src/nvm.rs#L139-L143)). The storage is laid out for that:
+
+- **Each copy of a record has a page to itself.** A record has two copies, and a write goes over the older one. If it is cut, the page it was on may be unreadable, and the latest copy is on another page: the record is the one before the write. Nothing was signed, since the signature comes after the write.
+- **The settings, the import key, the states of the derived keys and each share have a page each**, so a cut during an approval can't reach a record, and a cut during a signature can't reach a share.
+- **A copy counts only with its checksum.** A key that has a copy it can't read, and no valid one, signs no vote and no block (`B10A`). It is not taken for a new key, which would sign again what it has signed. It still signs the duties that need no record, and an exit.
+- **A page of settings or of key states that can't be read stops the signing.** The network has to be enabled again, a derived key started again, each with a press, and the keys go on from their records.
+
+A key with no copy left comes back only through an approval on the screen. A slot takes its share again, from the starting point the screen shows, as a new device does. A derived key takes its record back from an export; if it has none, it signs no vote and no block on this install. One case of it is a cut during the very first write of a key: the app can't tell it from a record that was lost, and does not guess.
+
+What it does not cover:
+
+- **The chip.** This is the damage Ledger describes, applied to the emulator's saved flash. No power was cut on a device during a write, and the code that writes the flash is closed.
+- **The latest copy lost in another way than by a cut write**, a worn page for instance. The app then reads the copy before it, one record behind, and can't tell.
+- **A cut in the middle of the import of a share.** The import takes several writes, and the slot is empty in between. If the slot held the same key before, its old record is not kept: the next import starts from the point it gives, which the screen shows.
+- **Random bytes in the page of the key states.** A state is one byte. A page that is erased or half written reads as keys that are not started. A page of random bytes, which is not what Ledger describes, could read as a started key.
+
 ## What the design trusts
 
-- **Ledger's operating system and the chip's firmware**, which are closed. They isolate the app, derive the key, do the BLS arithmetic and store the flash.
+- **Ledger's operating system and the chip's firmware**, which are closed. They isolate the app, derive the key, do the BLS arithmetic and store the flash. A write that is cut must spoil no other page than the ones it was writing.
 - **The person who presses the buttons**, to read the network, the fee recipient and the exit they approve.
 - **The build.** An operator installs the app by hand, so they must check that the binary is the one the source gives. Builds are meant to be reproducible; this is not set up yet.
 - **The recovery phrase.** A key derived from it can be restored on a second device, and two devices with the same key and separate records can sign a slashable pair. Threshold shares avoid this, as long as each share lives on one device.
@@ -84,7 +102,7 @@ What it does not cover:
 
 ## What does not hold yet
 
-- **The fork version comes from the host.** A wrong one gives a signature that is valid on no real fork, so it cannot be used to slash. A version of another network with the same `genesis_validators_root` would be a problem; none exists to my knowledge.
+- **The fork version comes from the host.** A wrong one gives a signature that is valid on no real fork, so it cannot be used to slash. A version of another network with the same `genesis_validators_root` would be a problem; none exists to my knowledge. For an exit the daemon sends Capella's version, under which the chain checks every exit since Deneb ([EIP-7044](https://eips.ethereum.org/EIPS/eip-7044)), and not the one of the request: validator clients don't agree on what they put there. The device signs with what it is sent, so a daemon that lies gets an exit the chain refuses.
 - **The validator index of an exit is not checked against the key.** The device cannot know which index its key has. The person reads it on the screen.
 - **Sync committee messages sign a root the host gives**, under the sync committee domain. That is the duty itself: the message is a block root. It is not slashable.
 - **The device can't tell a share from any other number.** A share that does not belong to the key gives partial signatures that don't combine. The combiner finds it when the request carries its signing root; without it, the validator client is the one to reject the signature.
@@ -95,7 +113,7 @@ What it does not cover:
 - **A device takes a second share of a key it already holds**, in another slot, when the share's number differs. It would then keep both, each with its own record, and two shares sign alone. The test suite uses this to stand for three devices. A device that stays must take its new share in the slot of the old one; refusing the other case is not written.
 - **An update empties the device.** A new version of the app starts from an empty flash, and so does the app after an OS update, which installs every app again ([Ledger's documentation](https://developers.ledger.com/docs/device-app/explanation/memory/persistent-storage): the storage is filled from the app's file when it is loaded). The record, the shares and the import key go with it. A device of a 2-of-3 set is then a replaced one, and the same steps apply, one device at a time, while the two others sign. A key derived on the device takes its record across with an export, [above](#updating-a-single-device); an older export given back after the update is the case the device can't see. Ledger's wallet can save an app's storage before an OS update and put it back. The record is not kept there: that copy is taken while the app still signs, so it comes back as a rollback.
 - **The device runs unlocked.** A locked Ledger answers no command: the SDK refuses them before the app sees them. So the device's automatic PIN lock has to be off while it signs, as for Tezos bakers. Whoever reaches the device can then press its buttons: approve an exit, a setting or an export the host asks for, or close the app. They can't read a key. The PIN protects a device that is switched off, not one that signs. Locking the device when the app is closed is not written.
-- **Flash wear.** Every attestation writes one record. The number of writes the chip takes has not been measured.
+- **Flash wear.** Every attestation writes one record, on one of the two pages of its key in turn. The number of writes the chip takes has not been measured.
 - **A device that waits for a press signs nothing else**, so a host can stall a validator by asking for an exit or any other approval. This costs liveness only.
-- **Power cut during a record write** is handled by design and not tested.
+- **A power cut on the chip.** The storage is laid out for the damage Ledger's SDK describes, and the tests apply that damage to the emulator's flash ([above](#a-write-cut-by-a-power-loss)). No power was cut on a device.
 - **No audit.**

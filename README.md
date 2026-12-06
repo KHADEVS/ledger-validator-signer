@@ -9,7 +9,7 @@ The goal: getting root on the host gives an attacker neither the validator key n
 ## What it does
 
 - **It computes the signing root itself**, from the fields of the duty. There is no command that signs a root given by the host.
-- **It keeps the slashing record inside** ([EIP-3076](https://eips.ethereum.org/EIPS/eip-3076), minimal strategy). The record is written to the device's flash before the signature is made. Two records alternate per key, so a write cut by a power loss leaves the previous one, and nothing was signed. The host cannot roll it back.
+- **It keeps the slashing record inside** ([EIP-3076](https://eips.ethereum.org/EIPS/eip-3076), minimal strategy). The record is written to the device's flash before the signature is made. It has two copies, each on a flash page of its own, and a write goes over the older one: a write cut by a power loss can spoil the page it was on, and the latest copy is on another, so the record is the one before the write and nothing was signed. A key with no copy left to read signs no vote and no block, where it could be taken for a new key. The host cannot roll the record back. More in [THREAT-MODEL.md](THREAT-MODEL.md#a-write-cut-by-a-power-loss).
 - **It picks the domain of every duty.** An aggregate, a sync committee message or a RANDAO reveal can't come out as a block or a vote.
 - **Automatic signing has to be enabled on the device**, for one network that the screen names. A network it doesn't know is shown as its full `genesis_validators_root`.
 - **An exit needs a press every time.** The screen shows the validator index and the epoch.
@@ -51,7 +51,9 @@ Not signed: deposits (signed once, when a key is created), full blocks from befo
 
 ## The daemon
 
-`daemon/` is a small Rust program: `GET /upcheck`, `GET /api/v1/eth2/publicKeys` and `POST /api/v1/eth2/sign/{key}`. It holds no key and decides nothing. It turns the JSON of a request into the fields the device asks for. A slashable duty comes back as `412`, as the API says. A derived key that is not started, or that was stopped by an export, comes back as `500` with the reason.
+`daemon/` is a small Rust program: `GET /upcheck`, `GET /api/v1/eth2/publicKeys` and `POST /api/v1/eth2/sign/{key}`. It holds no key and decides nothing. It turns the JSON of a request into the fields the device asks for. A slashable duty comes back as `412`, as the API says. A derived key that is not started, or that was stopped by an export, comes back as `500` with the reason, and so does a key whose record the device can't read.
+
+An exit is signed with Capella's fork version: since Deneb the chain checks every exit under it, whatever the fork of the day ([EIP-7044](https://eips.ethereum.org/EIPS/eip-7044)). The daemon does not read that version from the request, where Lighthouse and Lodestar put Capella's and Prysm the fork of the day, leaving the rule to the signer. It knows it for Mainnet, Hoodi and Sepolia, and takes it from `--capella-fork-version` on any other network, where an exit is refused without it.
 
 For a key held as shares, each device's daemon gives a partial signature at `POST /partial/v1/eth2/sign/{key}` and lists its shares at `GET /api/v1/shares`. It does not offer such a key in `publicKeys`: a partial signature is of no use to a validator client. A daemon started with `--combine http://a:9000,http://b:9000,http://c:9000` holds no device. It serves the standard API, asks every signer at once, and answers with the key's signature once two of them have signed. When the request carries its signing root, a partial signature that is wrong is found and left out.
 
@@ -65,6 +67,7 @@ Today a daemon talks to the emulator over TCP, and to the other daemons over pla
 | --- | --- |
 | 22 examples, one per duty and fork: the signature verifies against the published signing root | [remote-signing-api](https://github.com/ethereum/remote-signing-api) |
 | The same examples as HTTP requests to the daemon, the device behind it | same |
+| An exit through the daemon, on Mainnet, with the fork data as Prysm sends it and as Lighthouse and Lodestar send it: both signatures verify under Capella's version. On a network the daemon does not know, the exit is refused until that version is given | this repository |
 | Every accept and refuse of the 38 cases matches | [slashing-protection-interchange-tests](https://github.com/eth-clients/slashing-protection-interchange-tests) |
 | Aggregates with 38 sizes of bit list, from empty to the 131,072 bits of the limit, in the three forms, against a root computed apart from the device | this repository |
 | Exit: reject and approve, what the screen shows. Registration: another fee recipient, gas limit or network is refused | this repository |
@@ -75,10 +78,11 @@ Today a daemon talks to the emulator over TCP, and to the other daemons over pla
 | A key derived on the device, across an update. It signs no duty until a press starts it. The export stops it, also after a restart. An export changed in any of 7 places, made for another network or made under another recovery phrase is refused. Its own export starts the key again, on the same install and after an update, and what was signed before is still refused. An older export does not lower the record of the install that made it. After an update it is taken, and a vote is signed twice: there the import screen is the only guard | this repository |
 | Keys used in turn each sign with their own key | this repository |
 | The record and the shares survive a restart; double and surround votes are still refused | this repository |
+| A write to flash cut by a power loss. The emulator can't cut one, so the test leaves in the saved flash what [Ledger's SDK](https://github.com/LedgerHQ/ledger-device-rust-sdk/blob/3524ed78047d717e9bfd5d93f1287d580281704b/ledger_device_sdk/src/nvm.rs#L139-L143) says a cut can leave: the page being written unreadable, here erased, filled with noise, or half written. The record is the one before the write, and the next vote is signed over the spoiled copy. With no copy left, a key signs no vote and no block, old or new, and comes back only through an import approved on the screen. The pages of the settings and of the key states are spoiled too: nothing is signed until a person enables the network or starts the key again, and the records are still there | this repository |
 | The screen names the network, and the host can't swap it during the approval | this repository |
 | Nothing is signed before a network is enabled | this repository |
 
-`tests/faults.py` breaks the app on purpose, one fault at a time (34 of them), and checks that the suite notices each one.
+`tests/faults.py` breaks the app on purpose, one fault at a time (37 of them), and checks that the suite notices each one.
 
 Signatures are verified with [py_ecc](https://github.com/ethereum/py_ecc), apart from the emulator's own BLS code.
 
@@ -87,6 +91,7 @@ Gloas hashes an attestation another way ([EIP-7688](https://eips.ethereum.org/EI
 ## What is missing
 
 - **A physical device.** The emulator runs BLS on the host, and the app has not run on the chip. What is measured so far is the key derivation, through Ledger's Ethereum app, which computes a BLS public key for a path under `m/12381/3600` without a confirmation. On a Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture) as the Nano S Plus, at five path depths and five runs each: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command, one multiplication in G1 included. The signature itself, a hash to G2 and a multiplication in G2, is not timed yet, and neither is the flash wear. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159). An Ethereum validator's regular duties are two signatures per epoch. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. That is the load the timing has to fit. Timing the signature on a Nano S Plus comes before anything else.
+- **A power cut on the chip.** The flash is laid out for what Ledger's SDK says of a write that is cut, and the tests apply that damage to the emulator's saved flash. No power was cut on a device during a write.
 - **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do. The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
 - **Real validator clients.** The daemon passes the API's examples; no client has been run against it.
 - The Gloas payload duties.
@@ -144,7 +149,7 @@ Without `TEST_BUILD=1` the test commands don't exist.
 
 A key index from 32 to 35 names the slot of an imported share, and is used like any other key.
 
-Errors: `B101` slashable, `B102` network not enabled, `B103` unknown key or empty slot, or a key already started, `B104` busy, `B105` a duty in parts that does not hold together, `B106` not the approved fee recipient or gas limit, `B107` a share that does not decrypt or that the device can't hold, or a record whose tag is not the device's, `B108` a derived key not started on this install, `B109` a key stopped by the export of its record.
+Errors: `B101` slashable, `B102` network not enabled, `B103` unknown key or empty slot, or a key already started, `B104` busy, `B105` a duty in parts that does not hold together, `B106` not the approved fee recipient or gas limit, `B107` a share that does not decrypt or that the device can't hold, or a record whose tag is not the device's, `B108` a derived key not started on this install, `B109` a key stopped by the export of its record, `B10A` a key whose record can't be read (it signs no vote and no block).
 
 ## Licence
 

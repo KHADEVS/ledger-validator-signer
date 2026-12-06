@@ -12,9 +12,12 @@ With --release, checks instead that a release build has no test command.
   is refused, the record starts where the import says, and three slots sign as 2 of 3;
 - the replacement of a device in a 2-of-3 set, with four devices: the order that is safe, and why;
 - restart: the slashing record and the imported shares survive a power cycle;
+- a write to flash cut by a power loss: the page being written is left unreadable, and the record
+  is the one before the write; a key with no copy of its record left signs no vote and no block;
 - a key derived on the device, across an update that empties the app: it signs nothing until a
   press starts it, the export of its record stops it, and only its own export starts it again;
-- the daemon: the same API examples over HTTP, with the device behind it.
+- the daemon: the same API examples over HTTP, with the device behind it; an exit is signed with
+  Capella's fork version (EIP-7044), whatever fork the request carries.
 
 Environment: APP (the .elf), SPECULOS (the command), DATA (see fetch.sh), WORK (a scratch folder),
 DAEMON (the daemon's binary; without it, the daemon is not tested), STOP_AT_FIRST_FAILURE (any
@@ -58,7 +61,8 @@ PUBKEY, ENABLE, ATTEST, BLOCK, MARK, IMPORT, RESET, SHARE = 0x06, 0x20, 0x21, 0x
 AGGREGATION_SLOT, RANDAO, SYNC_MESSAGE, SYNC_SELECTION = 0x27, 0x28, 0x29, 0x2A
 BEGIN, BITS, END, EXIT, SET_FEE, REGISTRATION = 0x2C, 0x2D, 0x2E, 0x30, 0x31, 0x32
 GET_IMPORT_KEY, IMPORT_SHARE, BAD_IMPORT = 0x33, 0x34, 0xB107
-START, EXPORT, RECORD, NOT_STARTED, STOPPED = 0x35, 0x36, 0x37, 0xB108, 0xB109
+START, EXPORT, RECORD, NOT_STARTED, STOPPED, UNREADABLE = 0x35, 0x36, 0x37, 0xB108, 0xB109, 0xB10A
+PAGE = 512  # a flash page of the Nano S Plus
 # A recovery phrase that is not the emulator's own: the test phrase of BIP-39.
 OTHER_PHRASE = "abandon " * 11 + "about"
 SLOT = 32  # key numbers from here up are the slots of imported shares
@@ -886,6 +890,18 @@ def test_replacement():
     stop(d)
 
 
+def ask(emu, ins, data, choice="Approve"):
+    """A command that waits for a press: the answer, the status, and what the screens showed."""
+    emu.write(ins, data)
+    for _ in range(100):  # the device derives a key before it shows anything
+        if "is ready" not in emu.screen():
+            break
+        time.sleep(0.1)
+    seen = emu.choose(choice)
+    out, sw = emu.answer()
+    return out, sw, seen
+
+
 def test_record():
     """A key derived on the device, across an update that empties the app's memory. The key is
     started with a press, the export of its record stops it, and that export starts it again."""
@@ -901,16 +917,6 @@ def test_record():
         duties = ((ATTEST, vote(key, root, 900, 901)), (BLOCK, block(900)), (RANDAO, head + le(1)),
                   (EXIT, head + bytes(16)))
         return all(emu.send(ins, data)[1] == why for ins, data in duties)
-
-    def ask(emu, ins, data, choice="Approve"):
-        emu.write(ins, data)
-        for _ in range(100):  # the device derives a key before it shows anything
-            if "is ready" not in emu.screen():
-                break
-            time.sleep(0.1)
-        seen = emu.choose(choice)
-        out, sw = emu.answer()
-        return out, sw, seen
 
     def record(seen):
         """What an approval showed: its first screen, then the key, the votes and the blocks."""
@@ -1033,6 +1039,126 @@ def test_restart():
     emu.stop()
 
 
+def test_power_cut():
+    """A write to flash cut by a power loss. The emulator can't cut one, so the test leaves in the
+    saved flash what a cut can leave, by the account of Ledger's own SDK: the page being written
+    unreadable, with all it holds. Each copy of a record has a page to itself, and a write goes
+    over the older copy."""
+    root, key, witness, kept = b"\x42" * 32, 5, 6, 7
+    number = struct.pack(">I", key)
+
+    def votes(emu, who, *pairs):
+        return [emu.send(ATTEST, vote(who, root, source, target))[1] for source, target in pairs]
+
+    def page_of(data, what):
+        """Where the flash page that holds these bytes starts."""
+        assert data.count(what) == 1, f"found {data.count(what)} times in the flash"
+        return data.find(what) // PAGE * PAGE
+
+    def copies(data, older, latest):
+        """The pages of the two copies of a record, from the votes they hold."""
+        return [page_of(data, struct.pack("<QQ", *pair)) for pair in (older, latest)]
+
+    def restart(spoiled, fill=lambda page: b"\xff" * PAGE):
+        """The emulator again, on the flash it saved, where these pages can't be read."""
+        data = bytearray(clean)
+        for start in spoiled:
+            data[start:start + PAGE] = fill(bytes(data[start:start + PAGE]))
+        open(path, "wb").write(data)
+        return Emulator(fresh=False)
+
+    emu = Emulator()
+    assert emu.enable(root)[0] == 0x9000
+    assert votes(emu, key, (10, 11), (11, 12)) == [0x9000] * 2  # two writes: one on each copy
+    assert votes(emu, witness, (20, 21)) == [0x9000]
+    # A derived key with an export of its record.
+    assert votes(emu, kept, (30, 31), (31, 32)) == [0x9000] * 2
+    export, sw, _ = ask(emu, EXPORT, struct.pack(">I", kept))
+    assert sw == 0x9000
+    # A share in a slot, which has signed since the point its import gave.
+    emu.write(GET_IMPORT_KEY)
+    emu.choose("Approve")
+    secret = secrets.randbelow(curve_order - 1) + 1
+    share = seal_share(emu.answer()[0], 0, 1, G1_to_pubkey(multiply(G1, secret)), secret, source=40, target=41, flags=1)
+    emu.write(IMPORT_SHARE, share)
+    emu.choose("Approve")
+    assert emu.answer()[1] == 0x9000 and votes(emu, SLOT, (41, 42)) == [0x9000]
+    record = emu.send(MARK, number)
+    emu.stop()
+    (path,) = glob.glob(f"{emu.work}/*nvram*")
+    clean = open(path, "rb").read()
+
+    def alone(start):
+        """Nothing on this page but one short run of bytes."""
+        used = [i for i, b in enumerate(clean[start:start + PAGE]) if b]
+        return bool(used) and used[-1] - used[0] < 64
+
+    kept_twice = all(clean.count(struct.pack("<QQ", *pair)) == 1 for pair in ((10, 11), (11, 12)))
+    check("power cut: the flash holds two copies of a record, the latest and the one before", kept_twice)
+    if not kept_twice:
+        return
+    older, latest = copies(clean, (10, 11), (11, 12))
+    check("power cut: each copy has a flash page to itself", older != latest and alone(older) and alone(latest))
+
+    fills = (("erased", lambda page: b"\xff" * PAGE),
+             ("filled with noise", lambda page: secrets.token_bytes(PAGE)),
+             ("half written", lambda page: bytes(b if i % 2 else 0xFF for i, b in enumerate(page))))
+    for name, fill in fills:
+        emu = restart([older], fill)
+        ok = (emu.send(MARK, number) == record and votes(emu, key, (11, 12), (10, 13), (3, 4)) == [SLASHABLE] * 3
+              and votes(emu, witness, (20, 21)) == [SLASHABLE])
+        check(f"power cut: the page being written is left {name}: the record is the one before the write", ok)
+        if name != fills[-1][0]:
+            emu.stop()
+    check("power cut: the next vote is signed, over the copy that can't be read", votes(emu, key, (12, 13)) == [0x9000])
+    emu.stop()
+    emu = Emulator(fresh=False)
+    check("power cut: and it is kept after a restart", votes(emu, key, (12, 13), (13, 14)) == [SLASHABLE, 0x9000])
+    emu.stop()
+
+    # Not what one cut leaves: no copy of these records can be read any more.
+    emu = restart(copies(clean, (10, 11), (11, 12)) + copies(clean, (30, 31), (31, 32)) + copies(clean, (40, 41), (41, 42)))
+    head = header(key, b"\0\0\0\1", root)
+    refused = votes(emu, key, (3, 4), (12, 13)) + [emu.send(BLOCK, head + le(900) + le(0) + secrets.token_bytes(96))[1],
+                                                   emu.send(MARK, number)[1]]
+    check("power cut: a key with no copy of its record left signs no vote and no block, old or new",
+          refused == [UNREADABLE] * 4, str([hex(sw) for sw in refused]))
+    if refused != [UNREADABLE] * 4:
+        emu.stop()
+        return
+    check("power cut: and its record is not exported", emu.send(EXPORT, number)[1] == UNREADABLE)
+    check("power cut: it still signs what has no record", emu.send(RANDAO, head + le(1))[1] == 0x9000)
+    check("power cut: the other keys keep their records", votes(emu, witness, (20, 21), (21, 22)) == [SLASHABLE, 0x9000])
+    _, sw, seen = ask(emu, RECORD, export)
+    check("power cut: a derived key in that state takes its record back from its export, shown on the screen",
+          sw == 0x9000 and plain(shown(seen, "Votes")) == "source31,target32"
+          and votes(emu, kept, (31, 32), (32, 33)) == [SLASHABLE, 0x9000], str(seen))
+    check("power cut: a slot in that state signs no vote", votes(emu, SLOT, (42, 43)) == [UNREADABLE])
+    emu.write(IMPORT_SHARE, share)
+    seen = emu.choose("Approve")
+    check("power cut: it takes its share again as a new device does, from the point its screen shows",
+          emu.answer()[1] == 0x9000 and plain(shown(seen, "Not before")) == "source40,target41,slot0"
+          and votes(emu, SLOT, (40, 41), (42, 43)) == [SLASHABLE, 0x9000], str(seen))
+    emu.stop()
+
+    emu = restart([page_of(clean, root)])
+    first = votes(emu, key, (12, 13)) + votes(emu, witness, (21, 22))
+    check("power cut: the page of the settings can't be read: nothing is signed until the network is enabled again, "
+          "and the records are still there",
+          first == [NOT_ENABLED] * 2 and emu.enable(root)[0] == 0x9000
+          and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000], str([hex(sw) for sw in first]))
+    emu.stop()
+
+    emu = restart([page_of(clean, bytes([1] * kept + [2] + [1] * (31 - kept)))])
+    first = votes(emu, key, (12, 13))
+    _, sw, seen = ask(emu, START, number)
+    check("power cut: the page of the key states can't be read: a derived key signs nothing until a press starts it, "
+          "and it starts from its record",
+          first == [NOT_STARTED] and sw == 0x9000 and plain(shown(seen, "Votes")) == "source11,target12"
+          and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000], str(seen))
+    emu.stop()
+
+
 def http(method, url, body=None, accept=None):
     headers = {"Content-Type": "application/json"}
     if accept:
@@ -1070,9 +1196,12 @@ def test_daemon():
 
     url = "http://127.0.0.1:9100"
     log = open(f"{WORK}/daemon.log", "w")
+    # The network of the examples has one fork version: for its exit, that is Capella's.
+    capella = unhex(examples["VOLUNTARY_EXIT"]["value"]["fork_info"]["fork"]["current_version"])
     daemon = subprocess.Popen([exe, "--device", "127.0.0.1:9999", "--listen", "127.0.0.1:9100", "--keys", "32",
                                "--genesis-fork-version", "0x" + genesis.hex(),
-                               "--genesis-validators-root", "0x" + root.hex()], stdout=log, stderr=log)
+                               "--genesis-validators-root", "0x" + root.hex(),
+                               "--capella-fork-version", "0x" + capella.hex()], stdout=log, stderr=log)
     try:
         for _ in range(200):
             time.sleep(0.25)
@@ -1130,6 +1259,73 @@ def test_daemon():
         emu.stop()
 
 
+def test_exit_version():
+    """Since Deneb the chain checks an exit under Capella's fork version, whatever the fork of the
+    day (EIP-7044). Some validator clients send that version, others send the fork of the day and
+    leave the rule to the signer. The daemon gives the device Capella's version in both cases."""
+    exe = os.environ.get("DAEMON")
+    if not exe:
+        print("skip the fork version of an exit: DAEMON is not set")
+        return
+    url, epoch, index = "http://127.0.0.1:9100", 420000, 123456
+    arguments = ["--device", "127.0.0.1:9999", "--listen", "127.0.0.1:9100", "--keys", "1"]
+    shapes = {
+        "the fork of the day, as Prysm sends it": ("0x05000000", "0x06000000", "411392"),
+        "Capella's version twice, as Lighthouse and Lodestar send it": ("0x03000000", "0x03000000", str(epoch)),
+    }
+
+    def request(previous, current, since, root):
+        fork = {"previous_version": previous, "current_version": current, "epoch": since}
+        return {"type": "VOLUNTARY_EXIT", "fork_info": {"fork": fork, "genesis_validators_root": "0x" + root.hex()},
+                "voluntary_exit": {"epoch": str(epoch), "validator_index": str(index)}}
+
+    def valid_under(version, root, body):
+        signing_root = sha(sha(pad(le(epoch)), pad(le(index))), domain(b"\4\0\0\0", version, root))
+        return bls.Verify(unhex(key), signing_root, unhex(json.loads(body)["signature"]))
+
+    def approved(body):
+        answer = []
+        target = f"{url}/api/v1/eth2/sign/{key}"
+        thread = threading.Thread(target=lambda: answer.append(http("POST", target, body, "application/json")))
+        thread.start()
+        time.sleep(0.5)
+        emu.choose("Approve")
+        thread.join(120)
+        return answer[0]
+
+    emu = Emulator()
+    assert emu.enable(MAINNET)[0] == 0x9000
+    emu.sock.close()  # the daemon takes the device from here
+    daemon = start_daemon(exe, arguments, url, "daemon.log")
+    try:
+        key = json.loads(http("GET", url + "/api/v1/eth2/publicKeys")[1])[0]
+        for name, shape in shapes.items():
+            status, body = approved(request(*shape, MAINNET))
+            check(f"exit: on Mainnet, a request with {name}, is signed under Capella's version",
+                  status == 200 and valid_under(bytes.fromhex("03000000"), MAINNET, body), f"{status} {body[:80]}")
+        daemon.terminate()
+        daemon.wait(20)
+
+        # A network the daemon does not know: Capella's version is given when it starts.
+        other, version = secrets.token_bytes(32), secrets.token_bytes(4)
+        emu.sock = socket.create_connection(("127.0.0.1", emu.apdu), timeout=60)
+        assert emu.enable(other)[0] == 0x9000
+        emu.sock.close()
+        daemon = start_daemon(exe, arguments, url, "daemon.log")
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{key}", request(*shapes[next(iter(shapes))], other))
+        check("exit: on a network it does not know, the daemon asks for Capella's version and sends the device nothing",
+              status == 400 and "--capella-fork-version" in body and "is ready" in emu.screen(), f"{status} {body[:80]}")
+        daemon.terminate()
+        daemon.wait(20)
+        daemon = start_daemon(exe, arguments + ["--capella-fork-version", "0x" + version.hex()], url, "daemon.log")
+        status, body = approved(request(*shapes[next(iter(shapes))], other))
+        check("exit: with that version given, the exit is signed under it",
+              status == 200 and valid_under(version, other, body), f"{status} {body[:80]}")
+    finally:
+        daemon.terminate()
+        emu.stop()
+
+
 def start_daemon(exe, arguments, url, log_name):
     log = open(f"{WORK}/{log_name}", "w")
     daemon = subprocess.Popen([exe] + arguments, stdout=log, stderr=log)
@@ -1176,7 +1372,9 @@ def test_combiner():
         return ok, f"{status} {body[:80]}"
 
     def arguments(n):
-        return ["--device", f"127.0.0.1:{emus[n].apdu}", "--listen", f"127.0.0.1:{9101 + n}", "--keys", "0"]
+        # The network of the examples has one fork version: for its exit, that is Capella's.
+        return ["--device", f"127.0.0.1:{emus[n].apdu}", "--listen", f"127.0.0.1:{9101 + n}", "--keys", "0",
+                "--capella-fork-version", examples["VOLUNTARY_EXIT"]["fork_info"]["fork"]["current_version"]]
 
     def stop(n):
         daemons[n].terminate()
@@ -1329,10 +1527,12 @@ def main():
     test_keys(emu)
     emu.stop()
     test_restart()
+    test_power_cut()
     test_import()
     test_replacement()
     test_before_approval()
     test_daemon()
+    test_exit_version()
     test_combiner()
     print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
     return bool(FAILED)
