@@ -7,8 +7,6 @@
 #define PURPOSE   12381
 #define COIN_TYPE 3600
 
-cx_err_t get_bls_sk(const uint32_t *path, uint8_t path_length, cx_ecfp_384_private_key_t *sk);
-
 /* How many signing keys the device derives: m/12381/3600/key/0/0, key below this number. */
 #define DERIVED_KEYS 32
 
