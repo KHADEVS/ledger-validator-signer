@@ -147,7 +147,7 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
         }
         Ok((_, device::DENIED)) => Err(Device("rejected on the device".into())),
         Ok((_, device::NOT_STARTED)) => Err(Device(
-            "this key was not started on the device: start it as new, or import its record".into(),
+            "this key was not started on the device: start it as new or from a floor, or import its record".into(),
         )),
         Ok((_, device::STOPPED)) => Err(Device(
             "this key is stopped: its record was exported, and it signs again once imported".into(),

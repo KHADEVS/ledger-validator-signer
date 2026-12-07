@@ -100,6 +100,11 @@ FAULTS = [
      "(old.has_attestation && old.target > target) ? old.target : target", "target"),
     ("derived key: record imported without asking", "    g_pending = true;\n    ui_confirm(3, record_choice);",
      "    g_pending = true;\n    record_choice(true);"),
+    ("derived key: a floor is shown and not kept",
+     "    if (g_record.floor) {\n        store_mark(g_record.key, &g_record.mark);\n    }\n", ""),
+    ("derived key: a floor lowers the record of the install",
+     "(m.has_block && m.block_slot > block_slot) ? m.block_slot : block_slot", "block_slot"),
+    ("derived key: an empty floor is taken", "f[0] == 0 || ", ""),
 ]
 if os.environ.get("ONLY"):
     FAULTS = [f for f in FAULTS if os.environ["ONLY"] in f[0]]

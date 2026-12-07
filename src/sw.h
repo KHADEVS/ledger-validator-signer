@@ -17,7 +17,7 @@
 /* A registration for another fee recipient or gas limit than the ones approved on the device. */
 #define SW_SETTING 0xB106
 /* A key share that does not decrypt, or that the device cannot hold. A record whose tag is not
- * this device's. */
+ * this device's. A floor that does not hold together. */
 #define SW_BAD_IMPORT 0xB107
 /* A key derived on the device that was not started on this install: a press starts it as new, or
  * its record is imported. */

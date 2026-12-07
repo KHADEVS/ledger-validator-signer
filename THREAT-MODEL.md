@@ -25,7 +25,7 @@ Does not have the device in hand, and does not know its PIN.
 | A share arrives intact and unseen | Sealed to a key made in the device (ECDH on P-256, HKDF-SHA256, AES-256-GCM), with the slot, the share's number, the validator's key and its starting point authenticated. The screen shows them and asks. | import tests: 16 ways to tamper, reject, what the screen shows |
 | | The device shows a check of its import key, to compare with the one shown where the share is sealed. | import key test |
 | A share's record can't go back | Its record starts where the import says. The same share again keeps the higher of the two; the same share in another slot is refused. | import tests |
-| A derived key's record crosses an update | On an install, a derived key signs nothing until a press starts it as new or its record is imported. The export stops the key before the record leaves, and carries a tag keyed from the seed. The app takes back only its own export, and never lowers the record it holds. | record tests: an update, another recovery phrase, 7 ways to tamper |
+| A derived key's record crosses an update | On an install, a derived key signs nothing until a press starts it, as new or from a floor shown on the screen, or its record is imported. The export stops the key before the record leaves, and carries a tag keyed from the seed. The app takes back only its own export, and never lowers the record it holds. | record tests: an update, another recovery phrase, 7 ways to tamper; floor tests |
 | No slashable signature | The device parses the duty and computes the signing root. There is no command that signs a given root. | `a root given by the host is never signed` |
 | | The record is checked and written to flash before the signature is made. | EIP-3076 interchange tests, 38 cases |
 | | A record has two copies, each with a counter and a checksum, each on a flash page of its own. A write goes over the older copy, so a write cut short can spoil only that one. With no copy left to read, a key signs no vote and no block. | power cut tests, on the damage Ledger's SDK describes; no power was cut on a chip |
@@ -65,10 +65,12 @@ The export carries an HMAC keyed from the seed at `m/12381/3600/i/1`, a path no 
 
 Why the key stops: while the device keeps signing, a copy of its record held by the host is an older record a moment later, and giving it back is a rollback. Once the key has stopped, the copy is the last word of that install. EIP-3076 asks the same of any export. The design is Zealynx's.
 
+**When the export is lost**, the key is started from a floor: the operator gives the last source and target and the last block slot, and the screen shows the record the key will start from. The key then refuses what it would refuse had it signed those itself. The note taken at step 1 is that record. A beacon explorer is the other place to read one, with less in it: it shows the votes and blocks the chain included, not a vote that was signed and never included. A floor carries no tag, because it can only raise the record. One set too high keeps the key from signing until the chain is past it, and the app keeps the higher of the floor and the record it holds. The floor is Zealynx's too.
+
 What it does not cover:
 
 - **An older export, after an update.** The operator exports, updates, imports, signs for a month, then exports and updates again. The host can now give back the first export. Its tag is good, and the new app has no memory left to know that a later one exists. Only the person can see it: the import screen shows an older record than the one noted at the last export. The test suite runs this and gets a vote signed twice. On the install that made it, an older export changes nothing: the app keeps the higher of the two records.
-- **A press that says "new" for a key that is not.** The record then starts empty. Same person, same screen.
+- **A press that says "new" for a key that is not, or a floor below what the key signed.** The record then starts empty, or too low. Same person, same screen.
 - **A second device with the same recovery phrase** takes the export too. This is the phrase's weakness, listed below.
 - **Shares.** A slot has no export: its device is replaced, with the steps above.
 
@@ -98,7 +100,7 @@ What it does not cover:
 - **The recovery phrase.** A key derived from it can be restored on a second device, and two devices with the same key and separate records can sign a slashable pair. Threshold shares avoid this, as long as each share lives on one device.
 - **The machine where a key is split.** The whole key is there once, in clear, and so are the shares before they are sealed. It should be offline and wiped afterwards. A key generation between the devices would remove it; it is not written.
 - **The person who imports a share**, to compare the check of the import key, and to read the validator's key and the starting point on the screen. A starting point set too early lets the device sign again what the validator signed elsewhere. When a device is replaced, the same person follows the order of the steps.
-- **The person who updates a single device**, to note the record on the export screen and compare it with the import screen, and to start as new only a key that is new.
+- **The person who updates a single device**, to note the record on the export screen and compare it with the import screen, to start as new only a key that is new, and to give no floor below what the key signed.
 
 ## What does not hold yet
 

@@ -922,7 +922,15 @@ def test_record():
         """What an approval showed: its first screen, then the key, the votes and the blocks."""
         return seen[0], shown(seen, "Key"), plain(shown(seen, "Votes")), plain(shown(seen, "Blocks"))
 
+    def floor(source=0, target=0, slot=0, flags=3, who=key):
+        """What a key is started from: the last vote and the last block it signed."""
+        return struct.pack(">I", who) + bytes([flags]) + le(source) + le(target) + le(slot)
+
+    def block_of(who, slot):
+        return header(who, b"\0\0\0\1", root) + le(slot) + le(0) + secrets.token_bytes(96)
+
     started = ("Start key / as new", str(key))
+    floored = "Start key / from a floor"
     exported = ("Export record / and stop key", str(key))
     imported = ("Import record / and start key", str(key))
 
@@ -957,6 +965,7 @@ def test_record():
     check("record: once exported, the key signs no duty", nothing_signed(emu, STOPPED))
     check("record: its state can be read", emu.send(MARK, number)[0][32:] == b"\2")
     check("record: a stopped key is not started as new", emu.send(START, number)[1] == STOPPED)
+    check("floor: a stopped key takes no floor", emu.send(START, floor(50, 51, 500))[1] == STOPPED)
     again, sw, _ = ask(emu, EXPORT, number)
     check("record: a stopped key gives the same export again", sw == 0x9000 and again == first)
     emu.stop()
@@ -1020,6 +1029,66 @@ def test_record():
     check("record: after an update an older export is taken too, and only its screen tells",
           sw == 0x9000 and record(seen) == imported + ("source11,target12", "slot100")
           and emu.send(ATTEST, vote(key, root, 12, 13))[1] == 0x9000, str(seen))
+    emu.stop()
+
+    # An update with the export lost. A press can't know that a key has a past: started as new,
+    # this one signs again what it signed.
+    emu = Emulator(started=False)
+    assert emu.enable(root)[0] == 0x9000
+    sw = ask(emu, START, number)[1]
+    check("record: started as new after an update, a key with a past signs its last vote again",
+          sw == 0x9000 and emu.send(ATTEST, vote(key, root, 12, 13))[1] == 0x9000)
+    emu.stop()
+
+    # So a key can be started from a floor: the last vote and the last block it signed, as noted
+    # on the export screen or as a beacon explorer shows them for the validator.
+    emu = Emulator(started=False)
+    assert emu.enable(root)[0] == 0x9000
+    bad = {"nothing in it": floor(flags=0), "no flag": floor(12, 13, 101, flags=0),
+           "an unknown flag": floor(12, 13, 101, flags=4),
+           "a source above its target": floor(14, 13, 101), "a vote without its flag": floor(12, 13, 101, flags=2),
+           "a block without its flag": floor(12, 13, 101, flags=1),
+           "a number too long for the screen": floor(12, 10 ** 12, 101)}
+    for name, data in bad.items():
+        check(f"floor: one with {name} is refused", emu.send(START, data)[1] == BAD_IMPORT)
+    check("floor: a cut one is refused", emu.send(START, floor(12, 13, 101)[:-1])[1] == BAD_LENGTH)
+    sw = ask(emu, START, floor(12, 13, 101), "Reject")[1]
+    check("floor: a start from a floor can be rejected, and the key signs nothing",
+          sw == DENIED and nothing_signed(emu, NOT_STARTED))
+    _, sw, seen = ask(emu, START, floor(12, 13, 101))
+    check("floor: a press starts the key from the floor that the screen shows",
+          sw == 0x9000 and record(seen) == (floored, str(key), "source12,target13", "slot101"), str(seen))
+    refused = [emu.send(ATTEST, vote(key, root, source, target))[1] == SLASHABLE
+               for source, target in ((12, 13), (11, 14), (10, 11))]
+    check("floor: the key refuses the vote of the floor, one that surrounds it, an older one, and the block",
+          all(refused) and emu.send(BLOCK, block(101))[1] == SLASHABLE, str(refused))
+    check("floor: it signs the next vote and the next block",
+          emu.send(ATTEST, vote(key, root, 13, 14))[1] == 0x9000 and emu.send(BLOCK, block(102))[1] == 0x9000)
+    check("floor: a started key takes no floor", emu.send(START, floor(50, 51, 500))[1] == BAD_KEY)
+
+    votes_only, blocks_only, held = key + 1, key + 2, key + 3
+    _, sw, seen = ask(emu, START, floor(12, 13, flags=1, who=votes_only))
+    check("floor: one for the votes alone leaves the blocks free",
+          sw == 0x9000 and record(seen) == (floored, str(votes_only), "source12,target13", "nonesigned")
+          and emu.send(ATTEST, vote(votes_only, root, 12, 13))[1] == SLASHABLE
+          and emu.send(BLOCK, block_of(votes_only, 5))[1] == 0x9000, str(seen))
+    _, sw, seen = ask(emu, START, floor(slot=101, flags=2, who=blocks_only))
+    check("floor: one for the blocks alone leaves the votes free",
+          sw == 0x9000 and record(seen) == (floored, str(blocks_only), "nonesigned", "slot101")
+          and emu.send(BLOCK, block_of(blocks_only, 101))[1] == SLASHABLE
+          and emu.send(ATTEST, vote(blocks_only, root, 1, 2))[1] == 0x9000, str(seen))
+    # A record this install already holds for the key (put there by the test command).
+    assert emu.send(IMPORT, struct.pack(">I", held) + b"\1\1" + le(300) + le(20) + le(21) + root)[1] == 0x9000
+    _, sw, seen = ask(emu, START, floor(12, 13, 101, who=held))
+    check("floor: one below the record of this install does not lower it",
+          sw == 0x9000 and record(seen) == (floored, str(held), "source20,target21", "slot300")
+          and emu.send(ATTEST, vote(held, root, 19, 22))[1] == SLASHABLE
+          and emu.send(BLOCK, block_of(held, 300))[1] == SLASHABLE, str(seen))
+    emu.stop()
+    emu = Emulator(fresh=False)
+    check("floor: the record it left is kept after a restart",
+          emu.send(ATTEST, vote(key, root, 13, 14))[1] == SLASHABLE
+          and emu.send(ATTEST, vote(key, root, 14, 15))[1] == 0x9000)
     emu.stop()
 
 

@@ -1100,6 +1100,7 @@ int handler_import_share(const uint8_t *d) {
 static struct {
     uint32_t key;
     mark_t mark;               /* the record shown: the one exported, or the one a key starts at */
+    bool floor;                /* start: the record shown is stored, since a floor raised it */
     uint8_t blob[RECORD_SIZE]; /* export: what leaves once the key is stopped */
 } g_record;
 
@@ -1165,15 +1166,35 @@ static void start_choice(bool approved) {
         return;
     }
     g_pending = false;
-    if (approved) {
-        uint8_t state = KEY_SIGNING;
-        nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    if (!approved) {
+        io_send_sw(SW_DENY);
+        return;
     }
-    io_send_sw(approved ? SW_OK : SW_DENY);
+    if (!record_unchanged()) {
+        io_send_sw(SW_BUSY);
+        return;
+    }
+    /* The record first: a write cut between the two leaves a key that does not sign. */
+    uint8_t state = KEY_SIGNING;
+    if (g_record.floor) {
+        store_mark(g_record.key, &g_record.mark);
+    }
+    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    io_send_sw(SW_OK);
 }
 
-/* A person says that the key is new: it signs from the record of this install, an empty one. */
-int handler_start_key(uint32_t key) {
+/*
+ * A person starts a key on this install. With the key number alone, they say that the key is new:
+ * it signs from the record of this install, an empty one. With a floor, they say what the key
+ * signed last, as they noted it at the export or as a beacon explorer shows it for the validator:
+ * the key then starts from that record, and refuses what it would refuse had it signed those
+ * itself. A floor needs no tag, since it can only raise the record: the worst a wrong one does is
+ * to keep the key from signing until the chain is past it. (Floor: Zealynx.)
+ *
+ * d: key 4 [| flags 1 | source 8 | target 8 | block slot 8], the flags as in an export.
+ */
+int handler_start_key(const uint8_t *d, size_t len) {
+    uint32_t key = U4BE(d, 0);
     mark_t m;
     if (g_pending) {
         return io_send_sw(SW_BUSY);
@@ -1188,8 +1209,31 @@ int handler_start_key(uint32_t key) {
     if (!load_mark(key, &m)) {
         return io_send_sw(SW_UNREADABLE);
     }
+    g_record.floor = len > 4;
+    if (g_record.floor) {
+        const uint8_t *f = d + 4;
+        uint64_t source = le64(f + 1), target = le64(f + 9), block_slot = le64(f + 17);
+        const uint64_t limit = 1000000000000ULL; /* keeps the numbers readable on the screen */
+        /* A floor holds a vote, a block or both, each with its flag, and no vote has its source
+         * above its target. */
+        if (f[0] == 0 || (f[0] & ~3) != 0 || source >= limit || target >= limit || block_slot >= limit ||
+            source > target || ((f[0] & 1) == 0 && target != 0) || ((f[0] & 2) == 0 && block_slot != 0)) {
+            return io_send_sw(SW_BAD_IMPORT);
+        }
+        /* Never below what this install holds. */
+        if (f[0] & 1) {
+            m.source = (m.has_attestation && m.source > source) ? m.source : source;
+            m.target = (m.has_attestation && m.target > target) ? m.target : target;
+            m.has_attestation = 1;
+        }
+        if (f[0] & 2) {
+            m.block_slot = (m.has_block && m.block_slot > block_slot) ? m.block_slot : block_slot;
+            m.has_block = 1;
+        }
+    }
     g_record.key = key;
-    screen_action("Start key", "as new");
+    g_record.mark = m;
+    screen_action("Start key", g_record.floor ? "from a floor" : "as new");
     show_record(key, &m);
     g_pending = true;
     ui_confirm(3, start_choice);
