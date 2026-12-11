@@ -2,7 +2,7 @@
 
 An Ethereum validator signer that runs inside the secure element of a Ledger Nano S Plus, with a small daemon that serves the standard remote-signing API in front of it.
 
-**Prototype. It has only run in Ledger's emulator, it is not audited, and it must not be used with a real key.**
+**Prototype. It is not audited, and it must not be used with a real key.** Its tests run in Ledger's emulator; on a device it has signed for [a few minutes](#on-a-nano-s-plus).
 
 The goal: getting root on the host gives an attacker neither the validator key nor a slashable signature.
 
@@ -17,7 +17,7 @@ The goal: getting root on the host gives an attacker neither the validator key n
 - **A key can be held as shares, one per device.** A share is imported encrypted to a key made inside the device, which shows what it imports and asks. Two devices of three then sign for the key, and a small combiner gives the validator client the key's signature. Any two pairs of devices have one in common, and that one refuses the conflicting vote.
 - **A derived key takes its record across an update.** A new version of the app, or an OS update, empties the app's memory. So on an install a derived key signs nothing until a press starts it, as new or from a floor, or until its record is imported. A floor is the last vote and the last block the key signed, for the day the export is lost. Exporting the record stops the key first, and the export carries a tag keyed from the seed: the app takes back only its own. The steps, and the case they don't cover, are in [THREAT-MODEL.md](THREAT-MODEL.md#updating-a-single-device).
 
-Keys are derived on the device at `m/12381/3600/i/0/0` ([EIP-2334](https://eips.ethereum.org/EIPS/eip-2334)). The app can't derive anything else. A key is derived once and stays in the secure element's memory while the app runs: on the chip the derivation takes about a second per level of the path ([measured](#what-is-missing)), too long to redo for every signature.
+Keys are derived on the device at `m/12381/3600/i/0/0` ([EIP-2334](https://eips.ethereum.org/EIPS/eip-2334)). The app can't derive anything else. A key is derived once and stays in the secure element's memory while the app runs: on the chip the derivation takes about a second per level of the path ([measured](#on-a-nano-s-plus)), too long to redo for every signature.
 
 ## Key shares
 
@@ -88,9 +88,37 @@ Signatures are verified with [py_ecc](https://github.com/ethereum/py_ecc), apart
 
 Gloas hashes an attestation another way ([EIP-7688](https://eips.ethereum.org/EIPS/eip-7688): progressive lists and containers). The Gloas aggregate example has the same content as the Fulu one and another root, and both are matched.
 
+## On a Nano S Plus
+
+`tests/device.py` runs a release build on a device over USB. It enables Hoodi and starts the key, a press each the first time, and then nothing is pressed: it signs 20 votes and a few of every other duty, times each command, asks again for what the record must refuse, and checks every signature against the public key the device gave. On a device it also needs Ledger's [ledgerblue](https://github.com/LedgerHQ/blue-loader-python) (`pip install ledgerblue`), the tool that loaded the app.
+
+On 2026-12-11, on a Nano S Plus with OS 1.7.0, with the release build of commit `3cde4f5` (SDK API level 27): the 54 signatures verify. The device refused a second vote for the last target, a vote that surrounds the last one, an older vote, a second block at the last slot and a vote for another network.
+
+| Command | Runs | Median | Fastest | Slowest |
+| --- | --- | --- | --- | --- |
+| public key, first request | 1 | 257 | 257 | 257 |
+| public key, again | 1 | 254 | 254 | 254 |
+| vote | 20 | 995 | 994 | 997 |
+| block | 5 | 994 | 993 | 994 |
+| RANDAO reveal | 5 | 981 | 981 | 981 |
+| aggregation slot proof | 5 | 981 | 981 | 982 |
+| sync committee message | 5 | 983 | 983 | 984 |
+| sync selection proof | 5 | 985 | 983 | 985 |
+| sync contribution and proof | 3 | 1,008 | 1,008 | 1,008 |
+| aggregate and proof, one committee (512 bits) | 3 | 1,037 | 1,036 | 1,039 |
+| aggregate and proof, the largest (131,072 bits) | 3 | 2,277 | 2,275 | 2,277 |
+
+Times in milliseconds, as the host sees them.
+
+The run was made three times over seven hours, with the device left plugged in, the app left open and the PIN lock turned off. The table is the last one, and no duty's median moved by more than 1 ms from one run to another. After the first, 200 RANDAO reveals asked one after another over 13 minutes took 979 to 983 ms each.
+
+The first request for a key after the app is opened derives it, once for as long as the app stays open. That request took 5,770 ms, against the 257 ms of the table, where the key was already there: 5.5 s of derivation. A Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture), had given about the same through Ledger's Ethereum app: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command. A signature is a hash to G2 and a multiplication in G2, and takes the chip a little under a second whatever the duty. A vote or a block writes its record to flash first, and that is in its time.
+
+An Ethereum validator's regular duties are two signatures per epoch: two seconds of the chip in 6.4 minutes. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. With one subcommittee, that is two seconds of the twelve in a slot, and three when it aggregates. The device signs one duty at a time, so the votes of keys that fall in the same slot wait for one another, a second each. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159).
+
 ## What is missing
 
-- **A physical device.** The emulator runs BLS on the host, and the app has not run on the chip. What is measured so far is the key derivation, through Ledger's Ethereum app, which computes a BLS public key for a path under `m/12381/3600` without a confirmation. On a Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture) as the Nano S Plus, at five path depths and five runs each: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command, one multiplication in G1 included. The signature itself, a hash to G2 and a multiplication in G2, is not timed yet, and neither is the flash wear. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159). An Ethereum validator's regular duties are two signatures per epoch. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. That is the load the timing has to fit. Timing the signature on a Nano S Plus comes before anything else.
+- **Days of duties on a device.** The runs above are a few minutes of signing with one key. No validator client has sent its duties to a device, and the flash wear is not measured. Only the duties in the table have run on the chip: not the exit, the registration, the shares, or the export and import of a record.
 - **A power cut on the chip.** The flash is laid out for what Ledger's SDK says of a write that is cut, and the tests apply that damage to the emulator's saved flash. No power was cut on a device during a write.
 - **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do. The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
 - **Real validator clients.** The daemon passes the API's examples; no client has been run against it.
