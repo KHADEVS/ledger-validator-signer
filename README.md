@@ -114,7 +114,9 @@ The run was made three times over seven hours, with the device left plugged in, 
 
 The first request for a key after the app is opened derives it, once for as long as the app stays open. That request took 5,770 ms, against the 257 ms of the table, where the key was already there: 5.5 s of derivation. A Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture), had given about the same through Ledger's Ethereum app: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command. A signature is a hash to G2 and a multiplication in G2, and takes the chip a little under a second whatever the duty. A vote or a block writes its record to flash first, and that is in its time.
 
-An Ethereum validator's regular duties are two signatures per epoch: two seconds of the chip in 6.4 minutes. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. With one subcommittee, that is two seconds of the twelve in a slot, and three when it aggregates. The device signs one duty at a time, so the votes of keys that fall in the same slot wait for one another, a second each. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159).
+An Ethereum validator's regular duties are two signatures per epoch: two seconds of the chip in 6.4 minutes. A proposal is two more in a row, the RANDAO reveal and then the block: two seconds of signing before the block can leave. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. With one subcommittee, that is two seconds of the twelve in a slot, and three when it aggregates. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159).
+
+The device signs one duty at a time and keeps up to 32 derived keys ready, so the votes of keys that fall in the same slot wait for one another, a second each. A vote is asked [a third of the way into the slot](https://github.com/ethereum/consensus-specs/blob/4285d8aeeb2da9b19fa0eb2c80240671601be2ba/specs/phase0/validator.md#attesting) at the latest, and the aggregators [send theirs at two thirds](https://github.com/ethereum/consensus-specs/blob/4285d8aeeb2da9b19fa0eb2c80240671601be2ba/specs/phase0/validator.md#broadcast-aggregate): three votes fit in those four seconds if their aggregation slot proofs were asked before the slot, and a fourth can miss the aggregate. A validator votes in one of the 32 slots of an epoch. If each key's slot is drawn evenly and independently of the others, a vote is the fourth of its slot or later once in 4,000 with 8 keys on the device, 3 times in 1,000 with 16, and 2 times in 100 with 32. That is arithmetic on the measured second, not a measurement: one key has signed on the chip.
 
 ## What is missing
 
@@ -128,6 +130,7 @@ An Ethereum validator's regular duties are two signatures per epoch: two seconds
 - The device can't check that a share belongs to the key it is imported for. A wrong one gives partial signatures that don't combine.
 - One fee recipient for all keys, where an operator may want one per key. A way to disable automatic signing, and flash wear levelling.
 - While the device waits for a press, it signs nothing else.
+- A proposal waits for its two signatures. The RANDAO reveal depends only on the epoch, so the daemon could ask for it before the slot; it does not.
 
 An operator would install the app by hand. It is not in Ledger's catalogue, which requires an audit by one of Ledger's partners.
 
@@ -144,6 +147,17 @@ DAEMON=daemon/target/release/validator-signer-daemon python3 tests/run.py
 ```
 
 Without `TEST_BUILD=1` the test commands don't exist.
+
+On a Nano S Plus, set up with a recovery phrase made for the test, plugged in and unlocked:
+
+```sh
+pip install ledgerblue
+make BOLOS_SDK=$NANOSP_SDK clean
+make BOLOS_SDK=$NANOSP_SDK load
+python3 tests/device.py
+```
+
+The SDK has to be the one of the device's OS: branch `API_LEVEL_27` of [ledger-secure-sdk](https://github.com/LedgerHQ/ledger-secure-sdk) for OS 1.7.0. `make load` hands the release build to `ledgerblue.loadApp`, with the arguments the [run on a device](#on-a-nano-s-plus) used, and the device asks before it takes an app that Ledger did not sign. `tests/device.py` needs the app open on the device.
 
 ## Commands
 
