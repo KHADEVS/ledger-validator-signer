@@ -62,6 +62,9 @@ enum Failure {
     UnknownKey,
     /// 412: the device's slashing record refuses the duty.
     Slashable,
+    /// 403: the person at the device chose Reject. It is not a fault of the signer: a client that
+    /// asks again after a 500, as Nimbus's does, would put the question back on the screen.
+    Rejected,
     /// 500: the device refused for another reason, or did not answer.
     Device(String),
 }
@@ -147,7 +150,7 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
         Ok((_, device::SETTING)) => {
             bad("the device has approved another fee recipient or gas limit")
         }
-        Ok((_, device::DENIED)) => Err(Device("rejected on the device".into())),
+        Ok((_, device::DENIED)) => Err(Rejected),
         Ok((_, device::LOCKED)) => Err(Device("the device is locked: enter its PIN".into())),
         Ok((_, device::NOT_STARTED)) => Err(Device(
             "this key was not started on the device: start it as new or from a floor, or import its record".into(),
@@ -181,16 +184,22 @@ fn exit_version(config: &Config, root: &[u8; 32]) -> Res<[u8; 4]> {
 
 /// How the device lays out and hashes an aggregate: 0 before Electra, 1 from Electra, 3 from
 /// Gloas. The layout of an attestation changed in Electra, and its hashing in Gloas. Lodestar
-/// names the fork in the request. Lighthouse names none: its aggregate is read by its shape, and
-/// only Electra's layout has `committee_bits`. Nothing in that shape tells Gloas from Electra, so
-/// an aggregate that names no fork is hashed Electra's way.
-fn aggregate_kind(version: Option<&str>, aggregate: &Value) -> u8 {
-    match version {
-        Some("GLOAS") => 3,
-        Some("ELECTRA" | "FULU") => 1,
-        Some(_) => 0,
-        None if aggregate["committee_bits"].is_null() => 0,
-        None => 1,
+/// names the fork in the request in capitals, Nimbus in small letters. Lighthouse names none: its
+/// aggregate is read by its shape, and only Electra's layout has `committee_bits`. Nothing in that
+/// shape tells Gloas from Electra, so an aggregate that names no fork is hashed Electra's way.
+/// A fork this daemon does not know is refused: hashed another fork's way, the aggregate would get
+/// a signature the chain rejects, and not every client sends the signing root to check it against.
+fn aggregate_kind(version: Option<&str>, aggregate: &Value) -> Res<u8> {
+    let Some(version) = version else {
+        return Ok(u8::from(!aggregate["committee_bits"].is_null()));
+    };
+    match version.to_ascii_uppercase().as_str() {
+        "GLOAS" => Ok(3),
+        "ELECTRA" | "FULU" => Ok(1),
+        "PHASE0" | "ALTAIR" | "BELLATRIX" | "CAPELLA" | "DENEB" => Ok(0),
+        _ => bad(format!(
+            "aggregate_and_proof.version: {version} is not a fork this signer knows"
+        )),
     }
 }
 
@@ -275,7 +284,7 @@ fn sign(
                 &outer["data"]
             };
             let aggregate = &m["aggregate"];
-            let kind = aggregate_kind(outer["version"].as_str(), aggregate);
+            let kind = aggregate_kind(outer["version"].as_str(), aggregate)?;
             let bits = bytes(&aggregate["aggregation_bits"], "aggregation_bits")?;
             let mut start = header(key, r, number(&aggregate["data"]["slot"], "slot")? / 32)?;
             start.push(kind);
@@ -372,6 +381,7 @@ fn answer(
         Err(Bad(why)) => text(400, why),
         Err(UnknownKey) => text(404, "unknown public key"),
         Err(Slashable) => text(412, "refused by the device's slashing record"),
+        Err(Rejected) => text(403, "rejected on the device"),
         Err(Device(why)) => text(500, why),
     }
 }
@@ -433,7 +443,7 @@ fn combined(
             .collect()
     });
     let mut parts: Vec<(u8, [u8; 96])> = Vec::new();
-    let (mut refused, mut rejected, mut other) = (0, None, Vec::new());
+    let (mut refused, mut denied, mut rejected, mut other) = (0, 0, None, Vec::new());
     for ((_, address, share), answer) in asked.iter().zip(answers) {
         match answer {
             Ok((200, text)) => {
@@ -446,6 +456,7 @@ fn combined(
                 }
             }
             Ok((412, _)) => refused += 1,
+            Ok((403, _)) => denied += 1,
             Ok((400, text)) => rejected = Some(text),
             Ok((status, text)) => other.push(format!("{address}: {status} {text}")),
             Err(e) => other.push(format!("{address}: {e}")),
@@ -454,6 +465,9 @@ fn combined(
     if parts.len() < config.threshold {
         if refused > 0 {
             return Err(Slashable);
+        }
+        if denied > 0 {
+            return Err(Rejected);
         }
         if let Some(why) = rejected {
             return bad(why);
@@ -720,12 +734,38 @@ mod tests {
     fn an_aggregate_that_names_no_fork_is_read_by_its_shape() {
         let electra = json!({ "aggregation_bits": "0x01", "committee_bits": "0x0100000000000000" });
         let before = json!({ "aggregation_bits": "0x01" });
-        assert_eq!(aggregate_kind(None, &electra), 1);
-        assert_eq!(aggregate_kind(None, &before), 0);
+        assert_eq!(aggregate_kind(None, &electra).ok(), Some(1));
+        assert_eq!(aggregate_kind(None, &before).ok(), Some(0));
         // A named fork is believed, whatever the shape.
-        assert_eq!(aggregate_kind(Some("FULU"), &electra), 1);
-        assert_eq!(aggregate_kind(Some("GLOAS"), &electra), 3);
-        assert_eq!(aggregate_kind(Some("DENEB"), &before), 0);
+        assert_eq!(aggregate_kind(Some("FULU"), &electra).ok(), Some(1));
+        assert_eq!(aggregate_kind(Some("GLOAS"), &electra).ok(), Some(3));
+        assert_eq!(aggregate_kind(Some("DENEB"), &before).ok(), Some(0));
+    }
+
+    #[test]
+    fn a_fork_is_known_by_its_name_in_capitals_or_in_small_letters() {
+        let electra = json!({ "aggregation_bits": "0x01", "committee_bits": "0x0100000000000000" });
+        // On a Fulu network, Nimbus's validator client writes "electra" and Lodestar's "FULU".
+        for (name, kind) in [
+            ("electra", 1),
+            ("Fulu", 1),
+            ("gloas", 3),
+            ("deneb", 0),
+            ("phase0", 0),
+        ] {
+            assert_eq!(
+                aggregate_kind(Some(name), &electra).ok(),
+                Some(kind),
+                "{name}"
+            );
+        }
+        // An unknown name is refused, not hashed the way of the forks before Electra.
+        for name in ["", "heze", "ELECTRA ", "electra2"] {
+            assert!(
+                matches!(aggregate_kind(Some(name), &electra), Err(Bad(_))),
+                "{name}"
+            );
+        }
     }
 
     #[test]

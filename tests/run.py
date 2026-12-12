@@ -1325,6 +1325,25 @@ def test_daemon():
             check(f"daemon: {name} without the fork's name, as Lighthouse sends it", ok, "" if ok else f"{status} {body[:80]}")
             bare += ok
         check("daemon: aggregates that name no fork signed", bare == 2, f"{bare} aggregates")
+        # Nimbus's validator client names the fork in small letters and sends no signing root:
+        # only the layout the daemon picks decides what the device signs.
+        small = 0
+        for name, example in examples.items():
+            v = example["value"]
+            if v["type"] != "AGGREGATE_AND_PROOF_V2" or v["aggregate_and_proof"]["version"] not in ("ELECTRA", "FULU"):
+                continue
+            named = dict(v["aggregate_and_proof"], version=v["aggregate_and_proof"]["version"].lower())
+            twin = {field: value for field, value in dict(v, aggregate_and_proof=named).items() if field != "signingRoot"}
+            status, body = http("POST", f"{url}/api/v1/eth2/sign/{used[name]}", twin, "application/json")
+            ok = status == 200 and bls.Verify(unhex(used[name]), unhex(v["signingRoot"]), unhex(json.loads(body)["signature"]))
+            check(f"daemon: {name} with the fork's name in small letters and no signing root, as Nimbus sends it",
+                  ok, "" if ok else f"{status} {body[:80]}")
+            small += ok
+            unknown = dict(twin, aggregate_and_proof=dict(named, version="heze"))
+            status, body = http("POST", f"{url}/api/v1/eth2/sign/{used[name]}", unknown, "application/json")
+            check(f"daemon: {name} under a fork's name the daemon does not know is 400", status == 400,
+                  f"{status} {body[:80]}")
+        check("daemon: aggregates that name the fork in small letters signed", small == 2, f"{small} aggregates")
         again = examples["ATTESTATION"]["value"]
         status, body = http("POST", f"{url}/api/v1/eth2/sign/{used['ATTESTATION']}", again)
         check("daemon: the same attestation again is 412", status == 412, f"{status} {body[:60]}")
@@ -1364,13 +1383,13 @@ def test_exit_version():
         signing_root = sha(sha(pad(le(epoch)), pad(le(index))), domain(b"\4\0\0\0", version, root))
         return bls.Verify(unhex(key), signing_root, unhex(json.loads(body)["signature"]))
 
-    def approved(body):
+    def approved(body, choice="Approve"):
         answer = []
         target = f"{url}/api/v1/eth2/sign/{key}"
         thread = threading.Thread(target=lambda: answer.append(http("POST", target, body, "application/json")))
         thread.start()
         time.sleep(0.5)
-        emu.choose("Approve")
+        emu.choose(choice)
         thread.join(120)
         return answer[0]
 
@@ -1402,6 +1421,10 @@ def test_exit_version():
         status, body = approved(request(*shapes[next(iter(shapes))], other))
         check("exit: with that version given, the exit is signed under it",
               status == 200 and valid_under(version, other, body), f"{status} {body[:80]}")
+        # Nimbus's validator client asks again after a 500: a rejection must not look like a fault.
+        status, body = approved(request(*shapes[next(iter(shapes))], other), "Reject")
+        check("exit: rejected on the screen, the daemon answers 403 and the screen is free again",
+              status == 403 and "rejected on the device" in body and "is ready" in emu.screen(), f"{status} {body[:80]}")
     finally:
         daemon.terminate()
         emu.stop()
