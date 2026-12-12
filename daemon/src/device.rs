@@ -43,8 +43,9 @@ enum Link {
 
 pub struct Device {
     link: Link,
-    /// The public key number 0 as first read. Over USB it tells the device from another one.
-    first_key: Option<Vec<u8>>,
+    /// The first public key that was read: which one was asked, and the answer. Over USB it
+    /// tells the device from another one.
+    first_key: Option<(Vec<u8>, Vec<u8>)>,
     /// The opening of the USB device on which that key was last compared.
     checked: u64,
 }
@@ -58,6 +59,10 @@ fn with_status(mut answer: Vec<u8>) -> io::Result<(Vec<u8>, u16)> {
     }
     let status = answer.split_off(answer.len() - 2);
     Ok((answer, u16::from_be_bytes([status[0], status[1]])))
+}
+
+fn length_of(data: &[u8]) -> io::Result<u8> {
+    u8::try_from(data.len()).map_err(|_| io::Error::other("command too long"))
 }
 
 /// One command to the emulator and its answer, each after its length.
@@ -148,8 +153,10 @@ impl Device {
         }
         let opened = self.opened();
         if self.checked != opened {
-            if let Some(known) = self.first_key.clone() {
-                let (key, status) = self.exchange(&[0xE0, PUBLIC_KEY, 0, 0, 4, 0, 0, 0, 0])?;
+            if let Some((which, known)) = self.first_key.clone() {
+                let mut again = vec![0xE0, PUBLIC_KEY, 0, 0, length_of(&which)?];
+                again.extend_from_slice(&which);
+                let (key, status) = self.exchange(&again)?;
                 if status != OK || key != known {
                     return Err(io::Error::other(
                         "this is not the device the daemon started with: restart the daemon",
@@ -163,7 +170,7 @@ impl Device {
 
     /// Sends one command and returns the answer with its status word.
     pub fn send(&mut self, ins: u8, data: &[u8]) -> io::Result<(Vec<u8>, u16)> {
-        let length = u8::try_from(data.len()).map_err(|_| io::Error::other("command too long"))?;
+        let length = length_of(data)?;
         // The parts of a duty follow its first command: the check is made once, before it.
         if ins != BITS && ins != END {
             self.ready()?;
@@ -171,8 +178,8 @@ impl Device {
         let mut apdu = vec![0xE0, ins, 0, 0, length];
         apdu.extend_from_slice(data);
         let (answer, status) = self.exchange(&apdu)?;
-        if ins == PUBLIC_KEY && data == [0u8; 4] && status == OK && self.first_key.is_none() {
-            self.first_key = Some(answer.clone());
+        if ins == PUBLIC_KEY && status == OK && self.first_key.is_none() {
+            self.first_key = Some((data.to_vec(), answer.clone()));
             self.checked = self.opened();
         }
         Ok((answer, status))
@@ -188,15 +195,16 @@ mod tests {
 
     /// A daemon that has started: it has read the public key number 0.
     fn started(fake: &Fake) -> Device {
+        started_with(fake, &[0; 4])
+    }
+
+    fn started_with(fake: &Fake, first: &[u8; 4]) -> Device {
         let mut device = Device {
             link: Link::Usb(fake.usb()),
             first_key: None,
             checked: 0,
         };
-        assert_eq!(
-            device.send(PUBLIC_KEY, &[0; 4]).unwrap(),
-            (KEY.to_vec(), OK)
-        );
+        assert_eq!(device.send(PUBLIC_KEY, first).unwrap(), (KEY.to_vec(), OK));
         device
     }
 
@@ -285,6 +293,28 @@ mod tests {
         assert_eq!(device.send(RANDAO, &[]).unwrap(), (vec![RANDAO; 96], OK));
         // Its key was asked once more, to tell it from another device.
         assert_eq!(sent(&fake, PUBLIC_KEY), 2);
+    }
+
+    #[test]
+    fn the_key_asked_again_is_the_first_one_read() {
+        // A daemon that holds shares only reads a slot first, not the key number 0.
+        let fake = Fake::new(&KEY);
+        let slot = [0, 0, 0, 33];
+        let mut device = started_with(&fake, &slot);
+        assert_eq!(device.send(PUBLIC_KEY, &[0, 0, 0, 34]).unwrap().1, OK);
+        fake.state().plugged = false;
+        assert!(device.send(RANDAO, &[]).is_err());
+        fake.replug();
+        fake.state().app_open = true;
+        assert_eq!(device.send(RANDAO, &[]).unwrap(), (vec![RANDAO; 96], OK));
+        let state = fake.state();
+        let asked: Vec<_> = state
+            .seen
+            .iter()
+            .filter(|(_, c)| c[1] == PUBLIC_KEY)
+            .collect();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[2].1[5..], slot);
     }
 
     #[test]
