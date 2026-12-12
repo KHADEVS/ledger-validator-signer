@@ -69,3 +69,23 @@ jobs:
         run: |
           chmod +x daemon-bin/validator-signer-daemon
           DAEMON=$PWD/daemon-bin/validator-signer-daemon /tmp/venv/bin/python tests/run.py
+
+  # The consensus-specs test vectors of the containers the device hashes, through the app in the
+  # emulator. A job of its own: the two archives are 1.4 GB to read through.
+  spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: ghcr.io/ledgerhq/ledger-app-builder/ledger-app-dev-tools:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Python packages
+        run: |
+          python3 -m venv --system-site-packages /tmp/venv
+          /tmp/venv/bin/pip install -r tests/requirements.txt
+      - name: Test build
+        run: make BOLOS_SDK=$NANOSP_SDK TEST_BUILD=1
+      - name: Vectors of consensus-specs
+        run: /tmp/venv/bin/python tests/spec.py --fetch
+      - name: The vectors in the emulator
+        run: /tmp/venv/bin/python tests/spec.py

@@ -89,6 +89,24 @@ The daemons talk to one another over plain HTTP.
 | The screen names the network, and the host can't swap it during the approval | this repository |
 | Nothing is signed before a network is enabled | this repository |
 
+`tests/spec.py` gives the app the test vectors of [consensus-specs](https://github.com/ethereum/consensus-specs/releases/tag/v1.7.0-beta.6), release v1.7.0-beta.6: the `ssz_static` cases of the containers the device hashes, in both presets and under every fork of the release, from phase0 to Heze, the fork after Gloas. A vector is a container filled with random or extreme values, with the root it has to hash to. The app is given the vector's fields as the duty they make, and its signature has to verify over the vector's root. A container that is the same in several forks has the same vectors under each, and each is run once: 1,019 in all.
+
+| Container | Given to the app as | Vectors |
+| --- | --- | --- |
+| AttestationData | a vote, and the data of an aggregate | 128 |
+| BeaconBlockHeader | a block | 128 |
+| AggregateAndProof, up to Deneb | an aggregate | 128 |
+| AggregateAndProof, Electra and Fulu | an aggregate | 5 |
+| AggregateAndProof, Gloas and Heze | an aggregate | 128 |
+| ContributionAndProof | a sync committee contribution | 128 |
+| SyncAggregatorSelectionData | a sync selection proof | 127 |
+| VoluntaryExit | an exit, approved on the screen | 124 |
+| ForkData | a network enabled on the screen, and a RANDAO reveal signed for it | 123 |
+
+In 73 of the AttestationData vectors the source comes after the target. No vote is made that way and the app refuses to sign one, so all 128 are also hashed as the data of an aggregate, where it refuses nothing. The bit list of an Electra aggregate has a limit that depends on the preset: the 123 vectors of the minimal preset have a root that a device built for mainnet does not compute, and they are left out. For each exit the screen has to show the vector's validator and epoch, and for each ForkData its network in full. Four controls check the test: a signature must not verify over another vector's root, nor an aggregate hashed in another fork's layout over its own.
+
+SigningData, the root and the domain that a signature is made over, is checked by every signature above. A RANDAO reveal, an aggregation slot proof and a sync committee message sign one number or one root, which leaves no container to test, and a builder registration is not a consensus-specs container. The release's BLS vectors sign a given message with a given private key, while the app signs only a root it has hashed itself from a duty's fields: they cannot be given to it.
+
 `tests/faults.py` breaks the app on purpose, one fault at a time (40 of them), and checks that the suite notices each one.
 
 Signatures are verified with [py_ecc](https://github.com/ethereum/py_ecc), apart from the emulator's own BLS code.
@@ -240,9 +258,11 @@ sh tests/fetch.sh
 pip install -r tests/requirements.txt
 cargo build --release --manifest-path daemon/Cargo.toml
 DAEMON=daemon/target/release/validator-signer-daemon python3 tests/run.py
+python3 tests/spec.py --fetch
+python3 tests/spec.py
 ```
 
-Without `TEST_BUILD=1` the test commands don't exist.
+Without `TEST_BUILD=1` the test commands don't exist. `tests/spec.py --fetch` downloads the two archives of consensus-specs vectors, 1.4 GB, checks their SHA-256 and keeps the cases it runs.
 
 On a Nano S Plus, set up with a recovery phrase made for the test, plugged in and unlocked:
 
