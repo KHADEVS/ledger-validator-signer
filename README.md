@@ -2,7 +2,7 @@
 
 An Ethereum validator signer that runs inside the secure element of a Ledger Nano S Plus, with a small daemon that serves the standard remote-signing API in front of it.
 
-**Prototype. It is not audited, and it must not be used with a real key.** Its tests run in Ledger's emulator; on a device it has signed for [a few minutes](#on-a-nano-s-plus) at a time, and then for six hours under [two validator clients](#two-validator-clients).
+**Prototype. It is not audited, and it must not be used with a real key.** Its tests run in Ledger's emulator; on a device it has signed for [a few minutes](#on-a-nano-s-plus) at a time, and then for eleven hours under [two validator clients](#two-validator-clients).
 
 The goal: getting root on the host gives an attacker neither the validator key nor a slashable signature.
 
@@ -127,7 +127,7 @@ The first request for a key after the app is opened derives it, once for as long
 
 An Ethereum validator's regular duties are two signatures per epoch: two seconds of the chip in 6.4 minutes. A proposal is two more in a row, the RANDAO reveal and then the block: two seconds of signing before the block can leave. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. With one subcommittee, that is two seconds of the twelve in a slot, and three when it aggregates. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159).
 
-The device signs one duty at a time and keeps up to 32 derived keys ready, so the votes of keys that fall in the same slot wait for one another, a second each. A vote is asked [a third of the way into the slot](https://github.com/ethereum/consensus-specs/blob/4285d8aeeb2da9b19fa0eb2c80240671601be2ba/specs/phase0/validator.md#attesting) at the latest, and the aggregators [send theirs at two thirds](https://github.com/ethereum/consensus-specs/blob/4285d8aeeb2da9b19fa0eb2c80240671601be2ba/specs/phase0/validator.md#broadcast-aggregate): three votes fit in those four seconds if their aggregation slot proofs were asked before the slot, and a fourth can miss the aggregate. A validator votes in one of the 32 slots of an epoch. If each key's slot is drawn evenly and independently of the others, a vote is the fourth of its slot or later once in 4,000 with 8 keys on the device, 3 times in 1,000 with 16, and 2 times in 100 with 32. That is arithmetic on the measured second, not a measurement: two keys have signed on the chip, and their votes fell in the same slot [twice](#two-validator-clients).
+The device signs one duty at a time and keeps up to 32 derived keys ready, so the votes of keys that fall in the same slot wait for one another, a second each. A vote is asked [a third of the way into the slot](https://github.com/ethereum/consensus-specs/blob/4285d8aeeb2da9b19fa0eb2c80240671601be2ba/specs/phase0/validator.md#attesting) at the latest, and the aggregators [send theirs at two thirds](https://github.com/ethereum/consensus-specs/blob/4285d8aeeb2da9b19fa0eb2c80240671601be2ba/specs/phase0/validator.md#broadcast-aggregate): three votes fit in those four seconds if their aggregation slot proofs were asked before the slot, and a fourth can miss the aggregate. A validator votes in one of the 32 slots of an epoch. If each key's slot is drawn evenly and independently of the others, a vote is the fourth of its slot or later once in 4,000 with 8 keys on the device, 3 times in 1,000 with 16, and 2 times in 100 with 32. That is arithmetic on the measured second, not a measurement: two keys have signed on the chip, and their votes fell in the same slot [six times in 103 epochs](#two-validator-clients).
 
 ## Two validator clients
 
@@ -135,67 +135,88 @@ On 2026-12-12 the validator clients of Lodestar 2.0.0 and Lighthouse 8.3.3 did t
 
 The network has 640 validators, the mainnet preset with its 12-second slots, and Fulu from genesis. One Lodestar beacon node ran it with its mock execution engine, and held the keys of the 638 other validators itself. The device's keys 1 and 2 took the place of two validators' keys in the genesis file, and each client was given the daemon as its remote signer: Lodestar with `--externalSigner.urls`, Lighthouse with a `web3signer` validator definition. Node and clients ran in WSL and the daemon on Windows, where the device was plugged in; a relay written for the run passed the requests from one to the other and logged each of them.
 
-In the first 60 epochs, 6 h 24 of the chain:
+In its first 103 epochs, 10 h 59 of the chain:
 
 | | Lodestar's client, key 1 | Lighthouse's client, key 2 |
 | --- | --- | --- |
-| Votes included in the next block | 60 of 60 | 60 of 60 |
-| Aggregates the node took | 60 of 60 | 60 of 60 |
-| Blocks proposed, and on the chain | 5 of 5 | 4 of 4 |
+| Votes included in the next block | 103 of 103 | 103 of 103 |
+| Aggregates the node took | 103 of 103 | 103 of 103 |
+| Blocks proposed, and on the chain | 6 of 6 | 4 of 4 |
 
 A committee of this network has 20 validators, few enough that every member aggregates: each key signed three times per epoch, the aggregation slot proof, the vote and the aggregate, and twice more for a block. No slot was left without a block, from the third epoch on each was finalized two epochs later, and both validators were paid their head, target and source rewards in every one. Neither client logged an error or a warning, and the node refused none of their votes, aggregates or blocks.
 
-The device was asked for 379 signatures and gave them all:
+The device was asked for 639 signatures and gave them all:
 
 | Request | Client | Count | Median | Fastest | Slowest |
 | --- | --- | --- | --- | --- | --- |
-| vote | Lodestar | 60 | 968 | 903 | 1,043 |
-| vote | Lighthouse | 60 | 960 | 900 | 1,026 |
-| aggregation slot proof | Lodestar | 61 | 951 | 891 | 1,008 |
-| aggregation slot proof | Lighthouse | 60 | 951 | 888 | 1,012 |
-| aggregate and proof | Lodestar | 60 | 1,006 | 939 | 1,080 |
-| aggregate and proof | Lighthouse | 60 | 1,003 | 935 | 1,058 |
-| block | Lodestar | 5 | 971 | 957 | 980 |
+| vote | Lodestar | 103 | 977 | 903 | 1,082 |
+| vote | Lighthouse | 103 | 973 | 900 | 1,065 |
+| aggregation slot proof | Lodestar | 104 | 960 | 891 | 1,053 |
+| aggregation slot proof | Lighthouse | 103 | 960 | 888 | 1,052 |
+| aggregate and proof | Lodestar | 103 | 1,017 | 939 | 1,115 |
+| aggregate and proof | Lighthouse | 103 | 1,015 | 935 | 1,117 |
+| block | Lodestar | 6 | 971 | 957 | 980 |
 | block | Lighthouse | 4 | 964 | 929 | 998 |
-| RANDAO reveal | Lodestar | 5 | 964 | 946 | 981 |
+| RANDAO reveal | Lodestar | 6 | 962 | 946 | 981 |
 | RANDAO reveal | Lighthouse | 4 | 954 | 919 | 1,001 |
 
-Times in milliseconds, as the relay saw them. Eight requests found the device busy and waited, 1,051 ms at most. Twice the two keys voted in the same slot, and the second vote waited a second for the first: all four were in the next block.
+Times in milliseconds, as the relay saw them. Twenty requests found the device busy and waited, 1,076 ms at most. Six times the two keys voted in the same slot, and the second vote waited a second for the first: all twelve were in the next block.
 
-A proposal is two signatures in a row, the RANDAO reveal and then the block. Nine blocks were proposed: the clients asked for the reveal up to 1.6 s into the slot and had the signed block 1.92 to 3.49 s into it, before the third of the slot at which its committee votes.
+A proposal is two signatures in a row, the RANDAO reveal and then the block. Ten blocks were proposed: the clients asked for the reveal up to 1.6 s into the slot and had the signed block 1.92 to 3.49 s into it, before the third of the slot at which its committee votes.
+
+### The sync committee, an exit and the lock
+
+That afternoon the run was stopped, in its 105th epoch, and a second chain was started for the same device. Two other keys of the device, 3 and 4, took the place of two validators that sit in the first sync committee, one seat each, and that propose at slots 17 and 14. Lodestar's client had key 3 and Lighthouse's key 4.
+
+**Sync committee.** There a key signs a message and a selection proof at every slot, and a contribution when it is picked to aggregate. In the first two epochs the device was asked for 350 signatures and gave them all. Each key's 63 messages were in the sync aggregate of the next block; no message is made for the genesis slot. The clients published 17 contributions and the node refused none, each key's two votes were in the next block, and neither client logged an error or a warning.
+
+| Request | Client | Count | Median | Fastest | Slowest |
+| --- | --- | --- | --- | --- | --- |
+| sync committee message | Lodestar | 63 | 958 | 889 | 1,009 |
+| sync committee message | Lighthouse | 63 | 961 | 890 | 1,012 |
+| sync selection proof | Lodestar | 63 | 959 | 889 | 1,015 |
+| sync selection proof | Lighthouse | 126 | 960 | 892 | 1,013 |
+| sync contribution and proof | Lodestar | 9 | 993 | 938 | 1,028 |
+| sync contribution and proof | Lighthouse | 8 | 984 | 943 | 1,017 |
+
+Times in milliseconds, without the wait. Lodestar's client asks for one selection proof per slot. Lighthouse's asks at its start for those of [the next two epochs](https://github.com/sigp/lighthouse/blob/57c2abc13078bf949e4d19df6178a644b064c32c/validator_client/src/lib.rs#L507), 64 for a validator with one seat, then one per slot: on the chip that first queue took a minute and a half, and no message was missed behind it. With four signatures or more to give in every slot, half of the requests found the device busy, and the longest wait was 2.9 s.
+
+**A proposal in the middle of it.** Each key proposed a block in those two epochs. Both times the client asked for the RANDAO reveal as the slot began, the two signatures waited 1.9 s in all behind sync committee signatures, and the signed block was back 3.88 and 3.89 s into its slot. That was in time, by a tenth of a second: the 20 validators of the slot's committee voted for the block, and the next block held all 512 seats of the sync committee.
+
+**Exit.** From epoch 2, where this network allows it, an exit was asked through each client's own command, `lighthouse validator-manager exit` through its client's HTTP API and `lodestar validator voluntary-exit` with the signer's address, and a person answered on the device. The first, for key 4, was rejected on the screen after 21 s. Lighthouse's client waits [12 seconds](https://github.com/sigp/lighthouse/blob/57c2abc13078bf949e4d19df6178a644b064c32c/validator_client/initialized_validators/src/lib.rs#L45) for the signer unless the validator's definition sets `request_timeout_ms`, and it had given up; the daemon answered `rejected on the device` and the node received nothing. The second, for key 3, was approved after 17 s. Lodestar's client [sets no limit](https://github.com/ChainSafe/lodestar/blob/edba9f746c83bb6612595b38602893f66fcfec3c/packages/validator/src/util/externalSignerClient.ts#L174): the node took the exit, and the validator was `active_exiting` one slot later. The device signs nothing while an exit is on its screen, for any key. Each of the two cost both keys their sync committee messages of two slots. A vote asked in that time waited 7.8 s and was still in the next block.
+
+**The lock.** The device's automatic PIN lock was then set to one minute, and the app opened again. Within two minutes the device locked itself, while it was signing. It stayed locked for a minute and a half, and the daemon answered each of the 29 requests of that time with `the device is locked: enter its PIN`. Once the PIN was entered the app was still open, and the next request was signed in 946 ms: the key was not derived again. Each time the app was closed to change the setting, the requests were answered with `no app is open on the device: open "ETH Validator"`, and the first signature after it was opened again took 6.2 s. A vote that fell while the app was closed was lost, as were the sync committee messages of the slots when it was closed or locked.
+
+**Builder registration.** Both clients were then started again with the builder flow (`--builder`, `--builder-proposals`), for a fee recipient and a gas limit approved once on the device's screen. The device signed the 12 registrations they asked for, one for Lodestar's client and one per slot for Lighthouse's, in 1.2 s each. The node had no builder and no relay received them, so each signature was checked here against the registration's root, computed from its fields: 12 of 12.
 
 ### The rest, in the emulator
 
-The same network ran with the app in the emulator and the two clients unchanged: first as a rehearsal, then for what the device was not asked that night. Nothing below ran on the chip.
+The same network also ran with the app in the emulator and the two clients unchanged: as a rehearsal before each run on the device, and for what the device was not asked. Nothing below ran on the chip.
 
-The rehearsal found a fault. The beacon node refused the aggregates of Lighthouse's client as badly signed: the daemon took a request that names no fork for the layout from before Electra. It now reads the layout from the aggregate, and the node takes them.
+The first rehearsal found a fault. The beacon node refused the aggregates of Lighthouse's client as badly signed: the daemon took a request that names no fork for the layout from before Electra. It now reads the layout from the aggregate, and the node takes them.
 
-**Sync committee.** With the two keys seated in the first sync committee, one seat each, both clients asked for a message and a selection proof at every slot, and for a contribution when their validator was picked to aggregate. Over the six epochs watched, every block from the second on held both seats in its sync aggregate, 191 blocks; no message is made for the genesis slot. The clients published 53 contributions and the node refused none. Lodestar's client asks for one selection proof per slot. Lighthouse's asks at its start for those of [the next two epochs](https://github.com/sigp/lighthouse/blob/57c2abc13078bf949e4d19df6178a644b064c32c/validator_client/src/lib.rs#L507), 64 in a row for a validator with one seat, then one per slot.
-
-**Exit.** An exit was asked through each client's own command, `lodestar validator voluntary-exit` with the signer's address and `lighthouse validator-manager exit` through its client's HTTP API, on a network set to allow an exit from epoch 2. Rejected on the screen, the daemon answers `rejected on the device`, the command fails and the node receives nothing. Approved, the validator is `active_exiting` one slot later. Lighthouse's client waits [12 seconds](https://github.com/sigp/lighthouse/blob/57c2abc13078bf949e4d19df6178a644b064c32c/validator_client/initialized_validators/src/lib.rs#L45) for the signer unless the validator's definition sets `request_timeout_ms`, and Lodestar's [sets no limit](https://github.com/ChainSafe/lodestar/blob/edba9f746c83bb6612595b38602893f66fcfec3c/packages/validator/src/util/externalSignerClient.ts#L174). In one run nobody pressed in time: Lighthouse's command failed after its 12 seconds and the exit stayed on the screen for 3 minutes 40. The device signs nothing while it waits, for any key. That epoch one validator's vote was not included, the other's came three blocks late, and each missed 18 or 19 of its 32 sync committee messages.
-
-**Builder registration.** Both clients were started with the builder flow (`--builder`, `--builder-proposals`) and the same fee recipient and gas limit, approved once on the screen. Each asked for a registration and the app signed it. The node had no builder and no relay received them, so each signature was checked here against the registration's root, computed from its fields: 309 of 309. Refused by the node, Lighthouse's client signed a new registration at every slot, and Lodestar's kept the one it had.
+**Sync committee, exits, registrations.** What the device did over two epochs, the emulator did over six: every block from the second on held both seats, 191 blocks, and the clients published 53 contributions, none refused. Each client's exit command was run both ways, rejected and approved. 309 registrations were signed and checked against their root; refused by the node, Lighthouse's client signed a new one at every slot, and Lodestar's kept the one it had. In one run nobody pressed for 3 minutes 40 while an exit was on the screen: that epoch one validator's vote was not included, the other's came three blocks late, and each missed 18 or 19 of its 32 sync committee messages.
 
 **Two clients on one key.** The mistake that gets a validator slashed: a second client, Lighthouse's, was started on the key that Lodestar's client was running. Each epoch the two asked for the validator's vote within a tenth of a second. The app signed the first and the daemon answered the second with `412`: five votes signed and five refused in five epochs. Both had asked for the same vote; the record keeps epochs and no root, and refuses a second signature for a target whatever it holds. At slot 17 the validator had a block to propose and the node built one for each client: two different blocks, with another state root and another body root. The first was signed and the second refused. The chain has one block at that slot, and the validator was not slashed.
 
-**At the chip's pace.** The emulator answers in 65 ms where the chip takes about 970. A last run held every answer back by the difference, with both keys in the sync committee: the queue a single device would have. Over two epochs the votes were in the next block and the sync committee messages in their aggregates, but the two blocks came late. Each was asked for while a selection proof was being signed, and was back 4.2 s into its slot, after the third of the slot: its committee had voted for the parent, and the sync aggregate of the next block was empty. Both blocks stayed on this chain of one node. This is the emulator behind a delay, not a device.
+**At the chip's pace.** The emulator answers in 65 ms where the chip takes about 970. Before the second run on the device, a rehearsal held every answer back by the difference, with both keys in the sync committee. It had the two blocks back 4.2 s into their slots, after their committees had voted for the parent. On the chip the same two blocks were back at 3.9 s, and their committees voted for them.
 
-The runs do not show everything. On the chip no sync committee duty, no exit and no registration went through a client. No relay took a registration. Teku, Prysm, Nimbus and Vouch were not run, and at Gloas an aggregate from Lighthouse would be hashed Electra's way.
+The runs do not show everything. On the chip no share was used, and no record was exported or imported. No relay took a registration. Teku, Prysm, Nimbus and Vouch were not run, and at Gloas an aggregate from Lighthouse would be hashed Electra's way.
 
 ## What is missing
 
-- **Days of duties on a device.** The longest run is six hours, of two keys under two validator clients, and the flash wear is not measured. Only the duties in the tables above have run on the chip: not the registration, the shares, or the export and import of a record. An exit was asked there, and its signature was never checked.
+- **Days of duties on a device.** The longest run is eleven hours, of two keys under two validator clients, and the flash wear is not measured. The sync committee was checked over two epochs of the 256 that a seat lasts. The shares, and the export and import of a record, have not run on the chip.
 - **A power cut on the chip.** The flash is laid out for what Ledger's SDK says of a write that is cut, and the tests apply that damage to the emulator's saved flash. No power was cut on a device during a write.
-- **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do. The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
-- **More clients, and more through them on the chip.** Lodestar's and Lighthouse's validator clients ran, against one Lodestar node. Teku, Prysm, Nimbus and Vouch did not. On the chip no sync committee duty, no exit and no registration went through a client, and no relay has taken a registration. At Gloas an aggregate from Lighthouse would be hashed Electra's way.
-- **USB from Linux, and a locked device.** The daemon has held a device from Windows only. On Linux it is the same code over hidraw: it compiles and its tests pass, and it has not talked to a device. What the daemon answers when the device is locked is tested against a device written from Ledger's code, and not yet on the chip.
+- **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do: set to one minute, it [locked the device in the middle of its duties](#the-sync-committee-an-exit-and-the-lock). The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
+- **More clients.** Lodestar's and Lighthouse's validator clients ran, against one Lodestar node. Teku, Prysm, Nimbus and Vouch did not. No relay has taken a registration. At Gloas an aggregate from Lighthouse would be hashed Electra's way.
+- **USB from Linux.** The daemon has held a device from Windows only. On Linux it is the same code over hidraw: it compiles and its tests pass, and it has not talked to a device.
 - The Gloas payload duties.
 - EIP-3076 files for the keys derived on the device. The device exports a key's record and takes its own export back, which is what an update needs. Nothing yet writes that export as an EIP-3076 file or walks an operator through an update. A derived key that signed in another signer before, under the same recovery phrase, is started from a floor that the operator gives by hand: nothing here reads it from that signer's EIP-3076 file.
 - Creating the shares between the devices (a DKG), so that the key never exists whole. Today it is split on a machine the operator trusts.
 - The device can't check that a share belongs to the key it is imported for. A wrong one gives partial signatures that don't combine.
 - One fee recipient for all keys, where an operator may want one per key. A way to disable automatic signing, and flash wear levelling.
-- While the device waits for a press, it signs nothing else.
-- A proposal waits for its two signatures, and for whatever the device is signing when they are asked. On the chip the signed block was back 1.92 to 3.49 s into its slot. In the emulator held to the chip's pace, behind the sync committee duties of two keys, it was back at 4.2 s, [too late](#the-rest-in-the-emulator). The RANDAO reveal depends only on the epoch, so the daemon could ask for it before the slot, and it could serve a proposal before the duties that can wait. It does neither: requests are served in the order they come.
+- While the device waits for a press, it signs nothing else. An exit left 17 and 21 s on the screen [cost two keys their sync committee messages](#the-sync-committee-an-exit-and-the-lock) of two slots each time.
+- A proposal waits for its two signatures, and for whatever the device is signing when they are asked. On the chip the signed block was back 1.92 to 3.49 s into its slot, and at 3.88 and 3.89 s [with two keys in the sync committee](#the-sync-committee-an-exit-and-the-lock): a tenth of a second before its committee votes, where one more signature in front of it would have made it late. The RANDAO reveal depends only on the epoch, so the daemon could ask for it before the slot, and it could serve a proposal before the duties that can wait. It does neither: requests are served in the order they come.
 
 An operator would install the app by hand. It is not in Ledger's catalogue, which requires an audit by one of Ledger's partners.
 
