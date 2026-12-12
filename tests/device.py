@@ -20,7 +20,7 @@ also derives the key (EIP-2333), which the app does once.
 Through the daemon a time is the whole HTTP request, and nothing is asked on the device: the
 network has to be enabled and the key started before, by a run without --daemon. The daemon
 does not give the key's record, so --epoch says where the votes start when the record is ahead
-of the clock.
+of the clock: every run prints the epoch of its last vote.
 """
 import argparse
 import json
@@ -239,7 +239,9 @@ def main():
     token = run.secrets.token_bytes
     for i in range(args.count):
         body = attestation((epoch + i) * 32, 3, token(32), epoch + i - 1, token(32), epoch + i, token(32))
-        duty("vote", ATTEST, head + body, root_of(1, run.data_root(body)))
+        sw = duty("vote", ATTEST, head + body, root_of(1, run.data_root(body)))
+        if args.daemon and i == 0 and sw == SLASHABLE:
+            raise SystemExit(f"the record of the key is past epoch {epoch}: give --epoch, an epoch after its last vote")
     last = epoch + args.count - 1
     for i in range(5):
         parts = [le(slot + i), le(77), token(32), token(32), token(32)]
@@ -295,6 +297,7 @@ def main():
 
     through = f"through the daemon at {args.daemon}" if args.daemon else f"app {'.'.join(map(str, version))}"
     print(f"\n{through}, key {key}, public key 0x{public.hex()}")
+    print(f"the last vote of the key now has the target epoch {last + 1}")
     print(f"\n| {'Command':<48} | Runs | Median | Fastest | Slowest |")
     print(f"|{'-' * 50}|------|--------|---------|---------|")
     for name, values in times.items():

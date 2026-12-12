@@ -57,7 +57,11 @@ An exit is signed with Capella's fork version: since Deneb the chain checks ever
 
 For a key held as shares, each device's daemon gives a partial signature at `POST /partial/v1/eth2/sign/{key}` and lists its shares at `GET /api/v1/shares`. It does not offer such a key in `publicKeys`: a partial signature is of no use to a validator client. A daemon started with `--combine http://a:9000,http://b:9000,http://c:9000` holds no device. It serves the standard API, asks every signer at once, and answers with the key's signature once two of them have signed. When the request carries its signing root, a partial signature that is wrong is found and left out.
 
-Today a daemon talks to the emulator over TCP, and to the other daemons over plain HTTP. A USB transport is still to write.
+A daemon reaches its device over USB with `--device usb`, and the emulator over TCP. Over USB it opens a Nano S Plus and no other Ledger. Before each duty it asks the device's OS which app is open, so that a command of this app goes to nothing else, and a locked device or a closed app makes the request fail with the reason. A device that was unplugged is opened again when it is back, and has to give the public key the daemon first read from it.
+
+The daemon stops waiting for an answer after three minutes, and an answer can come later than that: an exit waits for a press. Such an answer must not be taken for the next one. The device answers on the USB channel of [the last report it received](https://github.com/LedgerHQ/ledger-secure-sdk/blob/fea5cb38a682720d23b226dcb7781310f62ea85f/protocol/src/ledger_protocol.c#L174), so the daemon sends every command on a channel of its own and leaves out what comes back on another. And while the app owes an answer, Ledger's SDK [refuses every command](https://github.com/LedgerHQ/ledger-secure-sdk/blob/fea5cb38a682720d23b226dcb7781310f62ea85f/io_legacy/src/os_io_legacy.c#L489-L494), the question about the open app included: once that question is answered, nothing is owed. The daemon's tests play these cases against a device written from that code.
+
+The daemons talk to one another over plain HTTP.
 
 ## What is tested
 
@@ -112,6 +116,8 @@ Times in milliseconds, as the host sees them.
 
 The run was made three times over seven hours, with the device left plugged in, the app left open and the PIN lock turned off. The table is the last one, and no duty's median moved by more than 1 ms from one run to another. After the first, 200 RANDAO reveals asked one after another over 13 minutes took 979 to 983 ms each.
 
+The next day the same run went through the daemon, a release build on Windows that held the device over USB: with `--daemon`, `tests/device.py` sends each duty as a request of the API. The 54 signatures verify, the slashable requests come back as `412`, and at the median each duty took 7 or 8 ms more than its command alone: 1,002 ms for a vote. Between two runs the device was unplugged and plugged back in, and it gave the record it had before: the same last vote, last block and count of writes.
+
 The first request for a key after the app is opened derives it, once for as long as the app stays open. That request took 5,770 ms, against the 257 ms of the table, where the key was already there: 5.5 s of derivation. A Ledger Flex, which has [the same secure element](https://developers.ledger.com/docs/device-app/explanation/ledger-os/hardware-architecture), had given about the same through Ledger's Ethereum app: 1.09 s for one level of EIP-2333 derivation, so 5.4 s for a validator key, and 0.27 s for the rest of the command. A signature is a hash to G2 and a multiplication in G2, and takes the chip a little under a second whatever the duty. A vote or a block writes its record to flash first, and that is in its time.
 
 An Ethereum validator's regular duties are two signatures per epoch: two seconds of the chip in 6.4 minutes. A proposal is two more in a row, the RANDAO reveal and then the block: two seconds of signing before the block can leave. In the sync committee, for 256 epochs (about 27 hours), a key signs every slot: a message, and a proof for each subcommittee it sits in, plus a contribution when it is picked to aggregate. With one subcommittee, that is two seconds of the twelve in a slot, and three when it aggregates. Tezos's developers [found](https://research-development.nomadic-labs.com/seoul-is-live.html) BLS signing on Ledger devices too slow for their chain, where a key signs twice per block; their app derived the key [twice for every signature](https://github.com/trilitech/ledger-app-tezos-baking/blob/17bb4f87b12eb09193026991fa790c9662c23345/src/crypto.c#L157-L159).
@@ -124,6 +130,7 @@ The device signs one duty at a time and keeps up to 32 derived keys ready, so th
 - **A power cut on the chip.** The flash is laid out for what Ledger's SDK says of a write that is cut, and the tests apply that damage to the emulator's saved flash. No power was cut on a device during a write.
 - **The automatic lock.** A locked Ledger answers no command, so its automatic PIN lock has to be turned off while it signs, as [Tezos bakers](https://github.com/trilitech/ledger-app-tezos-baking#readme) do. The device should be used for nothing else and kept where only the operator reaches it. The app does not lock the device when it is closed yet.
 - **Real validator clients.** The daemon passes the API's examples; no client has been run against it.
+- **USB from Linux, and the faults on the chip.** The daemon has held a device from Windows only. On Linux it is the same code over hidraw: it compiles and its tests pass, and it has not talked to a device. A closed app, a locked device, an unplugged device, an exit left without a press: what the daemon answers then is tested against a device written from Ledger's code, and not yet on the chip.
 - The Gloas payload duties.
 - EIP-3076 files for the keys derived on the device. The device exports a key's record and takes its own export back, which is what an update needs. Nothing yet writes that export as an EIP-3076 file or walks an operator through an update. A derived key that signed in another signer before, under the same recovery phrase, is started from a floor that the operator gives by hand: nothing here reads it from that signer's EIP-3076 file.
 - Creating the shares between the devices (a DKG), so that the key never exists whole. Today it is split on a machine the operator trusts.
@@ -158,6 +165,15 @@ python3 tests/device.py
 ```
 
 The SDK has to be the one of the device's OS: branch `API_LEVEL_27` of [ledger-secure-sdk](https://github.com/LedgerHQ/ledger-secure-sdk) for OS 1.7.0. `make load` hands the release build to `ledgerblue.loadApp`, with the arguments the [run on a device](#on-a-nano-s-plus) used, and the device asks before it takes an app that Ledger did not sign. `tests/device.py` needs the app open on the device.
+
+The same run through the daemon, which then holds the device:
+
+```sh
+daemon/target/release/validator-signer-daemon --device usb --listen 127.0.0.1:9000 --keys 1 &
+python3 tests/device.py --daemon http://127.0.0.1:9000 --epoch 142812
+```
+
+The daemon does not give a key's record, so `--epoch` says where the votes start: after the key's last vote, whose epoch every run prints.
 
 ## Commands
 

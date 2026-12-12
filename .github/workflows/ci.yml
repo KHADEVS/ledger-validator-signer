@@ -18,7 +18,7 @@ jobs:
         run: |
           cargo fmt --manifest-path daemon/Cargo.toml --check
           cargo clippy --manifest-path daemon/Cargo.toml --locked --all-targets -- -D warnings
-      - name: Tests of the combiner
+      - name: Tests of the combiner and of the USB transport
         run: cargo test --manifest-path daemon/Cargo.toml --locked
       # A static binary, so that it runs in the emulator's container whatever its C library.
       - name: Build
@@ -29,6 +29,17 @@ jobs:
         with:
           name: daemon
           path: daemon/target/x86_64-unknown-linux-musl/release/validator-signer-daemon
+
+  # The USB transport has held a device from Windows: it is built and tested there too.
+  daemon-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests of the combiner and of the USB transport
+        run: cargo test --manifest-path daemon/Cargo.toml --locked
+      - name: Build
+        run: cargo build --manifest-path daemon/Cargo.toml --locked --release
 
   test:
     needs: daemon
