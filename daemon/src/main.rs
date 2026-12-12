@@ -179,6 +179,21 @@ fn exit_version(config: &Config, root: &[u8; 32]) -> Res<[u8; 4]> {
     })
 }
 
+/// How the device lays out and hashes an aggregate: 0 before Electra, 1 from Electra, 3 from
+/// Gloas. The layout of an attestation changed in Electra, and its hashing in Gloas. Lodestar
+/// names the fork in the request. Lighthouse names none: its aggregate is read by its shape, and
+/// only Electra's layout has `committee_bits`. Nothing in that shape tells Gloas from Electra, so
+/// an aggregate that names no fork is hashed Electra's way.
+fn aggregate_kind(version: Option<&str>, aggregate: &Value) -> u8 {
+    match version {
+        Some("GLOAS") => 3,
+        Some("ELECTRA" | "FULU") => 1,
+        Some(_) => 0,
+        None if aggregate["committee_bits"].is_null() => 0,
+        None => 1,
+    }
+}
+
 fn sign(
     device: &mut Device,
     config: &Config,
@@ -254,18 +269,13 @@ fn sign(
         }
         "AGGREGATE_AND_PROOF" | "AGGREGATE_AND_PROOF_V2" => {
             let outer = &r["aggregate_and_proof"];
-            // The layout of an attestation changed in Electra, and its hashing in Gloas.
-            let kind = match outer["version"].as_str() {
-                Some("GLOAS") => 3u8,
-                Some("ELECTRA" | "FULU") => 1,
-                _ => 0,
-            };
             let m = if outer["data"].is_null() {
                 outer
             } else {
                 &outer["data"]
             };
             let aggregate = &m["aggregate"];
+            let kind = aggregate_kind(outer["version"].as_str(), aggregate);
             let bits = bytes(&aggregate["aggregation_bits"], "aggregation_bits")?;
             let mut start = header(key, r, number(&aggregate["data"]["slot"], "slot")? / 32)?;
             start.push(kind);
@@ -704,6 +714,18 @@ mod tests {
             exit_version(&config(None), &mainnet).ok(),
             Some([3, 0, 0, 0])
         );
+    }
+
+    #[test]
+    fn an_aggregate_that_names_no_fork_is_read_by_its_shape() {
+        let electra = json!({ "aggregation_bits": "0x01", "committee_bits": "0x0100000000000000" });
+        let before = json!({ "aggregation_bits": "0x01" });
+        assert_eq!(aggregate_kind(None, &electra), 1);
+        assert_eq!(aggregate_kind(None, &before), 0);
+        // A named fork is believed, whatever the shape.
+        assert_eq!(aggregate_kind(Some("FULU"), &electra), 1);
+        assert_eq!(aggregate_kind(Some("GLOAS"), &electra), 3);
+        assert_eq!(aggregate_kind(Some("DENEB"), &before), 0);
     }
 
     #[test]

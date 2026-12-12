@@ -1313,6 +1313,18 @@ def test_daemon():
             check(f"daemon: {name}", ok, "" if ok else f"{status} {body[:80]}")
             signed += ok
         check("daemon: examples signed", signed >= 23, f"{signed} examples")
+        # Lighthouse names no fork in an aggregate request: the daemon reads the layout from its shape.
+        bare = 0
+        for name, example in examples.items():
+            v = example["value"]
+            if v["type"] != "AGGREGATE_AND_PROOF_V2" or v["aggregate_and_proof"]["version"] not in ("ELECTRA", "FULU"):
+                continue
+            twin = dict(v, type="AGGREGATE_AND_PROOF", aggregate_and_proof=v["aggregate_and_proof"]["data"])
+            status, body = http("POST", f"{url}/api/v1/eth2/sign/{used[name]}", twin, "application/json")
+            ok = status == 200 and bls.Verify(unhex(used[name]), unhex(v["signingRoot"]), unhex(json.loads(body)["signature"]))
+            check(f"daemon: {name} without the fork's name, as Lighthouse sends it", ok, "" if ok else f"{status} {body[:80]}")
+            bare += ok
+        check("daemon: aggregates that name no fork signed", bare == 2, f"{bare} aggregates")
         again = examples["ATTESTATION"]["value"]
         status, body = http("POST", f"{url}/api/v1/eth2/sign/{used['ATTESTATION']}", again)
         check("daemon: the same attestation again is 412", status == 412, f"{status} {body[:60]}")
