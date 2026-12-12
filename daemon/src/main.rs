@@ -11,6 +11,7 @@
 
 mod combine;
 mod device;
+mod usb;
 
 use device::Device;
 use serde_json::{json, Value};
@@ -41,6 +42,7 @@ const CAPELLA: [(&str, [u8; 4]); 3] = [
 ];
 
 struct Config {
+    /// `usb`, or the address of the emulator's port.
     device: String,
     listen: String,
     keys: u32,
@@ -146,6 +148,7 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
             bad("the device has approved another fee recipient or gas limit")
         }
         Ok((_, device::DENIED)) => Err(Device("rejected on the device".into())),
+        Ok((_, device::LOCKED)) => Err(Device("the device is locked: enter its PIN".into())),
         Ok((_, device::NOT_STARTED)) => Err(Device(
             "this key was not started on the device: start it as new or from a floor, or import its record".into(),
         )),
@@ -156,7 +159,7 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
             "the device can't read the record of this key: it signs no vote and no block".into(),
         )),
         Ok((_, status)) => Err(Device(format!("the device answered {status:04X}"))),
-        Err(e) => Err(Device(format!("no answer from the device: {e}"))),
+        Err(e) => Err(Device(e.to_string())),
     }
 }
 
