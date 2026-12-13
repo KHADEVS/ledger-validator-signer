@@ -1,6 +1,6 @@
 """EIP-3076 files between the daemon and the slashing-protection commands of validator clients,
-both ways, with the app in the emulator: Lighthouse's and Lodestar's, and Teku's and Prysm's when
-their paths are given.
+both ways, with the app in the emulator: Lighthouse's and Lodestar's, and Teku's, Prysm's and
+Nimbus's when their paths are given.
 
 1. A derived key signs votes and blocks, and the daemon exports its record as an EIP-3076 file, for
    Hoodi. Each client's command imports that file, and its own export of it holds the same highest
@@ -9,19 +9,20 @@ their paths are given.
    emulator's own recovery phrase: the files that the run's validator clients kept start the same
    keys on a fresh install. The screen shows the highest numbers of each file, and the device
    refuses a vote at the file's highest target and a block at its highest slot, and signs the
-   next vote. A client is taken if RUN holds its folder: vc-lighthouse, vc-lodestar, vc-teku or
-   vc-prysm. devnet/run.sh leaves the first two.
+   next vote. A client is taken if RUN holds its folder: vc-lighthouse, vc-lodestar, vc-teku,
+   vc-prysm or vc-nimbus. devnet/run.sh leaves the first two.
 
 Lodestar's command asks a beacon node for the network's genesis: a stand-in answers on
 127.0.0.1:9597, beside the node of devnet/run.sh on 9596. The emulator takes the ports of run.py,
 so nothing else may hold them.
 
-  LIGHTHOUSE=... LODESTAR=... [TEKU=... PRYSM=...] DAEMON=... python tests/interop.py [RUN]
+  LIGHTHOUSE=... LODESTAR=... [TEKU=... PRYSM=... NIMBUS=...] DAEMON=... python tests/interop.py [RUN]
 
-Environment: as for run.py (APP, SPECULOS, WORK, DAEMON), and LIGHTHOUSE, LODESTAR, TEKU and PRYSM,
-the paths of the clients' binaries (Teku's needs Java, found as its script finds it: JAVA_HOME or
-the path; Prysm's is its validator binary). For RUN, the network's settings are read from
-devnet/params.sh."""
+Environment: as for run.py (APP, SPECULOS, WORK, DAEMON), and LIGHTHOUSE, LODESTAR, TEKU, PRYSM and
+NIMBUS, the paths of the clients' binaries (Teku's needs Java, found as its script finds it:
+JAVA_HOME or the path; Prysm's is its validator binary; Nimbus's is its beacon node, whose
+slashingdb command reads and writes its validator client's database). For RUN, the network's
+settings are read from devnet/params.sh."""
 import http.server
 import json
 import os
@@ -67,7 +68,8 @@ def sh(args):
 
 
 # The clients, and where a run keeps each one's database.
-FOLDERS = {"Lighthouse": "vc-lighthouse", "Lodestar": "vc-lodestar", "Teku": "vc-teku", "Prysm": "vc-prysm/data"}
+FOLDERS = {"Lighthouse": "vc-lighthouse", "Lodestar": "vc-lodestar", "Teku": "vc-teku", "Prysm": "vc-prysm/data",
+           "Nimbus": "vc-nimbus"}
 
 
 def given():
@@ -77,10 +79,11 @@ def given():
 
 class Clients:
     """The clients' slashing-protection commands, for one network. Teku's and Prysm's need none:
-    they take the network from the file."""
+    they take the network from the file. Nimbus's needs one to import, and none to export."""
 
-    def __init__(self, lighthouse_network, lodestar_network):
+    def __init__(self, lighthouse_network, lodestar_network, nimbus_network=()):
         self.lighthouse_network, self.lodestar_network = lighthouse_network, lodestar_network
+        self.nimbus_network = list(nimbus_network)
 
     def run(self, client, command, datadir, file):
         if client == "Lighthouse":
@@ -91,6 +94,8 @@ class Clients:
         if client == "Teku":
             where = "--from" if command == "import" else "--to"
             return sh([os.environ["TEKU"], "slashing-protection", command, f"--data-path={datadir}", f"{where}={file}"])
+        if client == "Nimbus":
+            return sh([os.environ["NIMBUS"], "slashingdb", command, f"--data-dir={datadir}", *self.nimbus_network, file])
         if client == "Prysm":
             args = [os.environ["PRYSM"], "slashing-protection-history", command, "--accept-terms-of-use",
                     f"--datadir={datadir}"]
@@ -130,7 +135,7 @@ def daemon_file_taken_by_clients():
     root, key = run.HOODI, 6
     Genesis.answer = {"genesis_time": HOODI_TIME, "genesis_validators_root": "0x" + root.hex(),
                       "genesis_fork_version": HOODI_VERSION}
-    clients = Clients(["--network", "hoodi"], ["--network", "hoodi"])
+    clients = Clients(["--network", "hoodi"], ["--network", "hoodi"], ["--network=hoodi"])
     emu = run.Emulator(started=False)
     assert emu.enable(root)[0] == 0x9000
     pubkey = emu.pubkey(key)
