@@ -1,6 +1,6 @@
 """EIP-3076 files between the daemon and the slashing-protection commands of validator clients,
 both ways, with the app in the emulator: Lighthouse's and Lodestar's, and Teku's, Prysm's and
-Nimbus's when their paths are given.
+Nimbus's and Web3Signer's when their paths are given.
 
 1. A derived key signs votes and blocks, and the daemon exports its record as an EIP-3076 file, for
    Hoodi. Each client's command imports that file, and its own export of it holds the same highest
@@ -10,19 +10,22 @@ Nimbus's when their paths are given.
    keys on a fresh install. The screen shows the highest numbers of each file, and the device
    refuses a vote at the file's highest target and a block at its highest slot, and signs the
    next vote. A client is taken if RUN holds its folder: vc-lighthouse, vc-lodestar, vc-teku,
-   vc-prysm or vc-nimbus. devnet/run.sh leaves the first two.
+   vc-prysm or vc-nimbus. devnet/run.sh leaves the first two. Web3Signer is not run there.
 
 Lodestar's command asks a beacon node for the network's genesis: a stand-in answers on
 127.0.0.1:9597, beside the node of devnet/run.sh on 9596. The emulator takes the ports of run.py,
 so nothing else may hold them.
 
-  LIGHTHOUSE=... LODESTAR=... [TEKU=... PRYSM=... NIMBUS=...] DAEMON=... python tests/interop.py [RUN]
+  LIGHTHOUSE=... LODESTAR=... [TEKU=... PRYSM=... NIMBUS=...] [WEB3SIGNER=... WEB3SIGNER_DB=...]
+  DAEMON=... python tests/interop.py [RUN]
 
-Environment: as for run.py (APP, SPECULOS, WORK, DAEMON), and LIGHTHOUSE, LODESTAR, TEKU, PRYSM and
-NIMBUS, the paths of the clients' binaries (Teku's needs Java, found as its script finds it:
-JAVA_HOME or the path; Prysm's is its validator binary; Nimbus's is its beacon node, whose
-slashingdb command reads and writes its validator client's database). For RUN, the network's
-settings are read from devnet/params.sh."""
+Environment: as for run.py (APP, SPECULOS, WORK, DAEMON), and LIGHTHOUSE, LODESTAR, TEKU, PRYSM,
+NIMBUS and WEB3SIGNER, the paths of the clients' binaries (Teku's and Web3Signer's need Java, found
+as their scripts find it: JAVA_HOME or the path; Prysm's is its validator binary; Nimbus's is its
+beacon node, whose slashingdb command reads and writes its validator client's database).
+Web3Signer keeps its record in PostgreSQL: WEB3SIGNER_DB is the JDBC URL of an empty database with
+Web3Signer's migrations applied, user and password in the URL. For RUN, the network's settings are
+read from devnet/params.sh."""
 import http.server
 import json
 import os
@@ -69,7 +72,7 @@ def sh(args):
 
 # The clients, and where a run keeps each one's database.
 FOLDERS = {"Lighthouse": "vc-lighthouse", "Lodestar": "vc-lodestar", "Teku": "vc-teku", "Prysm": "vc-prysm/data",
-           "Nimbus": "vc-nimbus"}
+           "Nimbus": "vc-nimbus", "Web3Signer": "web3signer"}
 
 
 def given():
@@ -78,8 +81,9 @@ def given():
 
 
 class Clients:
-    """The clients' slashing-protection commands, for one network. Teku's and Prysm's need none:
-    they take the network from the file. Nimbus's needs one to import, and none to export."""
+    """The clients' slashing-protection commands, for one network. Teku's, Prysm's and
+    Web3Signer's need none: they take the network from the file. Nimbus's needs one to import, and
+    none to export."""
 
     def __init__(self, lighthouse_network, lodestar_network, nimbus_network=()):
         self.lighthouse_network, self.lodestar_network = lighthouse_network, lodestar_network
@@ -94,6 +98,11 @@ class Clients:
         if client == "Teku":
             where = "--from" if command == "import" else "--to"
             return sh([os.environ["TEKU"], "slashing-protection", command, f"--data-path={datadir}", f"{where}={file}"])
+        if client == "Web3Signer":
+            # Its record is the database, whatever the folder.
+            where = "--from" if command == "import" else "--to"
+            return sh([os.environ["WEB3SIGNER"], "eth2", f"--slashing-protection-db-url={os.environ['WEB3SIGNER_DB']}",
+                       command, f"{where}={file}"])
         if client == "Nimbus":
             return sh([os.environ["NIMBUS"], "slashingdb", command, f"--data-dir={datadir}", *self.nimbus_network, file])
         if client == "Prysm":
