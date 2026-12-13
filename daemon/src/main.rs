@@ -736,8 +736,9 @@ fn reply(request: http::Request, outcome: Res<Vec<u8>>) {
 /// and its RANDAO reveal, block and payload envelope are asked one after the other, never
 /// together. Then what is due early in the slot, the votes, before what is due later, the
 /// aggregates and the payload timeliness votes, and what is due later still, the selection proofs
-/// computed ahead. An exit or a deposit comes last: each waits for a press and holds up all the
-/// rest.
+/// computed ahead. A sync committee selection proof for the slot under way comes before the
+/// aggregates: `rank_in` gives it `NOW`. An exit or a deposit comes last: each waits for a press
+/// and holds up all the rest.
 fn rank(kind: &str) -> u8 {
     match kind {
         "RANDAO_REVEAL" | "BLOCK" | "BLOCK_V2" | "EXECUTION_PAYLOAD_ENVELOPE" => 0,
@@ -745,12 +746,48 @@ fn rank(kind: &str) -> u8 {
         "AGGREGATE_AND_PROOF"
         | "AGGREGATE_AND_PROOF_V2"
         | "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF"
-        | "PAYLOAD_ATTESTATION_MESSAGE" => 2,
-        "AGGREGATION_SLOT" | "SYNC_COMMITTEE_SELECTION_PROOF" => 3,
-        "VALIDATOR_REGISTRATION" | "PROPOSER_PREFERENCES" => 4,
-        "VOLUNTARY_EXIT" | "DEPOSIT" => 6,
-        _ => 5,
+        | "PAYLOAD_ATTESTATION_MESSAGE" => 3,
+        "AGGREGATION_SLOT" | "SYNC_COMMITTEE_SELECTION_PROOF" => 4,
+        "VALIDATOR_REGISTRATION" | "PROPOSER_PREFERENCES" => 5,
+        "VOLUNTARY_EXIT" | "DEPOSIT" => 7,
+        _ => 6,
     }
+}
+
+/// The rank of a sync committee selection proof for the slot under way.
+const NOW: u8 = 2;
+
+/// `rank`, for a request that came when `latest` was the latest slot named by a request made in
+/// its slot. Lodestar's client asks for the sync committee selection proof of a slot as the slot
+/// begins, and sends the slot's message only once it has it: that proof is due as early as the
+/// message. Ranked with the other selection proofs, it waited behind the votes, the aggregates and
+/// the payload timeliness votes, and the message missed the contributions. A proof for the slot
+/// after `latest` counts as the slot under way, which may have begun with no request yet; one for
+/// a later slot was asked ahead. The proof still goes after the votes and sync committee messages,
+/// which do not wait for it, and it is not served while the device waits for a block.
+fn rank_in(kind: &str, r: &Value, latest: Option<u64>) -> u8 {
+    if kind == "SYNC_COMMITTEE_SELECTION_PROOF" {
+        let slot = number(&r["sync_aggregator_selection_data"]["slot"], "").ok();
+        if let (Some(slot), Some(latest)) = (slot, latest) {
+            if slot <= latest.saturating_add(1) {
+                return NOW;
+            }
+        }
+    }
+    rank(kind)
+}
+
+/// The slot a request is made in: that of a vote, a sync committee message, a block or a payload
+/// timeliness vote. A selection proof is asked ahead, and an aggregate later in its slot.
+fn made_in(kind: &str, r: &Value) -> Option<u64> {
+    let slot = match kind {
+        "ATTESTATION" => &r["attestation"]["slot"],
+        "SYNC_COMMITTEE_MESSAGE" => &r["sync_committee_message"]["slot"],
+        "BLOCK_V2" => &r["beacon_block"]["block_header"]["slot"],
+        "PAYLOAD_ATTESTATION_MESSAGE" => &unwrapped(&r["payload_attestation_message"])["slot"],
+        _ => return None,
+    };
+    number(slot, "").ok()
 }
 
 /// A signing request waiting for the device.
@@ -1029,6 +1066,8 @@ fn receive(
     queue: &Queue,
 ) {
     let mut number = 0;
+    // The latest slot named by a request made in its slot.
+    let mut latest: Option<u64> = None;
     for request in requests {
         let (path, query) = match request.path.split_once('?') {
             Some((path, query)) => (path.to_owned(), query.to_owned()),
@@ -1079,7 +1118,10 @@ fn receive(
                 Ok((parsed, key, slot)) => {
                     number += 1;
                     let kind = parsed["type"].as_str().unwrap_or("").to_owned();
-                    let rank = rank(&kind);
+                    let rank = rank_in(&kind, &parsed, latest);
+                    if let Some(slot) = made_in(&kind, &parsed) {
+                        latest = latest.max(Some(slot));
+                    }
                     queue.add(Waiting {
                         rank,
                         number,
@@ -1970,5 +2012,93 @@ mod tests {
             ahead.note(slot, "ATTESTATION", &at_epoch("ATTESTATION", 4, 0), &kept);
         }
         assert_eq!(ahead.due.len(), AHEAD);
+    }
+
+    fn proof_for(slot: u64) -> Value {
+        json!({ "sync_aggregator_selection_data": { "slot": slot.to_string(), "subcommittee_index": "0" } })
+    }
+
+    #[test]
+    fn a_sync_proof_for_the_slot_under_way_goes_before_the_aggregates() {
+        let proof = "SYNC_COMMITTEE_SELECTION_PROOF";
+        // The slot of the latest request made in its slot, the next one, and an earlier one.
+        assert_eq!(rank_in(proof, &proof_for(164), Some(164)), NOW);
+        assert_eq!(rank_in(proof, &proof_for(164), Some(163)), NOW);
+        assert_eq!(rank_in(proof, &proof_for(100), Some(164)), NOW);
+        // A later slot, a proof before any such request, or one that names no slot: asked ahead.
+        assert_eq!(rank_in(proof, &proof_for(166), Some(164)), rank(proof));
+        assert_eq!(rank_in(proof, &proof_for(227), Some(164)), rank(proof));
+        assert_eq!(rank_in(proof, &proof_for(164), None), rank(proof));
+        assert_eq!(rank_in(proof, &Value::Null, Some(164)), rank(proof));
+        // After the votes and sync committee messages, before the aggregates and the payload
+        // timeliness votes, and above what is served while a block is awaited.
+        assert!(rank("ATTESTATION") < NOW && rank("SYNC_COMMITTEE_MESSAGE") < NOW && NOW > 1);
+        for later in [
+            "AGGREGATE_AND_PROOF_V2",
+            "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF",
+            "PAYLOAD_ATTESTATION_MESSAGE",
+        ] {
+            assert!(NOW < rank(later), "{later}");
+        }
+        // Another kind keeps its rank.
+        let slot = json!({ "aggregation_slot": { "slot": "164" } });
+        assert_eq!(
+            rank_in("AGGREGATION_SLOT", &slot, Some(164)),
+            rank("AGGREGATION_SLOT")
+        );
+    }
+
+    #[test]
+    fn the_slot_a_request_is_made_in() {
+        let made = |kind: &str, r: Value| made_in(kind, &r);
+        assert_eq!(
+            made("ATTESTATION", json!({ "attestation": { "slot": "5" } })),
+            Some(5)
+        );
+        let message = json!({ "sync_committee_message": { "slot": "6" } });
+        assert_eq!(made("SYNC_COMMITTEE_MESSAGE", message), Some(6));
+        let block = json!({ "beacon_block": { "block_header": { "slot": "7" } } });
+        assert_eq!(made("BLOCK_V2", block), Some(7));
+        // A payload timeliness vote, wrapped with its version or not.
+        let wrapped = json!({ "payload_attestation_message": { "version": "GLOAS", "data": { "slot": "8" } } });
+        assert_eq!(made("PAYLOAD_ATTESTATION_MESSAGE", wrapped), Some(8));
+        let bare = json!({ "payload_attestation_message": { "slot": "9" } });
+        assert_eq!(made("PAYLOAD_ATTESTATION_MESSAGE", bare), Some(9));
+        // Asked ahead, or later in the slot.
+        assert_eq!(made("SYNC_COMMITTEE_SELECTION_PROOF", proof_for(10)), None);
+        let slot = json!({ "aggregation_slot": { "slot": "11" } });
+        assert_eq!(made("AGGREGATION_SLOT", slot), None);
+        assert_eq!(
+            made(
+                "RANDAO_REVEAL",
+                json!({ "randao_reveal": { "epoch": "1" } })
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn lodestar_s_proof_of_the_slot_goes_after_the_votes_and_before_the_rest() {
+        // As in slot 164 on the chip, the requests waiting while the device signs another.
+        let queue = Queue::default();
+        let now = |number| Waiting {
+            rank: NOW,
+            ..waiting("SYNC_COMMITTEE_SELECTION_PROOF", number)
+        };
+        queue.add(waiting("AGGREGATE_AND_PROOF_V2", 1));
+        queue.add(now(2));
+        queue.add(waiting("SYNC_COMMITTEE_MESSAGE", 3));
+        queue.add(waiting("ATTESTATION", 4));
+        queue.add(waiting("PAYLOAD_ATTESTATION_MESSAGE", 5));
+        queue.add(waiting("SYNC_COMMITTEE_SELECTION_PROOF", 6));
+        let served: Vec<u32> = (0..6).map(|_| queue.next().slot).collect();
+        assert_eq!(served, [3, 4, 2, 1, 5, 6]);
+        // While a block is awaited, it waits with the other proofs.
+        queue.add(now(7));
+        let start = Instant::now();
+        assert!(queue
+            .next_before(start + Duration::from_millis(100), 1)
+            .is_none());
+        assert_eq!(queue.next().slot, 7);
     }
 }

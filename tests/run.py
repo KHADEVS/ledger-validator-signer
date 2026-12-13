@@ -2083,6 +2083,86 @@ def test_randao_ahead():
             emu.stop()
 
 
+def test_sync_proof_order():
+    """Lodestar's client asks for a slot's sync committee selection proof as the slot begins, and
+    sends the slot's message only once it has it. The daemon serves a proof for the slot under way,
+    the latest slot a vote named or the next, before the selection proofs asked ahead, even those
+    that came first. Here the requests wait behind an exit on the screen."""
+    exe = os.environ.get("DAEMON")
+    if not exe:
+        print("skip the order of the sync committee selection proofs: DAEMON is not set")
+        return
+    url, port = "http://127.0.0.1:9100", 9100
+    arguments = ["--device", "127.0.0.1:9999", "--listen", f"127.0.0.1:{port}", "--keys", "1", "--randao-ahead", "no"]
+    fulu = bytes.fromhex("06000000")
+    info = {"fork": {"previous_version": "0x05000000", "current_version": "0x" + fulu.hex(), "epoch": "411392"},
+            "genesis_validators_root": "0x" + MAINNET.hex()}
+    epoch = 420000
+    slot = 32 * epoch + 4
+    vote = {"type": "ATTESTATION", "fork_info": info, "attestation": {
+        "slot": str(slot), "index": "0", "beacon_block_root": "0x" + "22" * 32,
+        "source": {"epoch": str(epoch - 1), "root": "0x" + "33" * 32},
+        "target": {"epoch": str(epoch), "root": "0x" + "44" * 32}}}
+    exit_request = {"type": "VOLUNTARY_EXIT", "fork_info": info,
+                    "voluntary_exit": {"epoch": str(epoch), "validator_index": "123456"}}
+
+    def proof(at):
+        return {"type": "SYNC_COMMITTEE_SELECTION_PROOF", "fork_info": info,
+                "sync_aggregator_selection_data": {"slot": str(at), "subcommittee_index": "1"}}
+
+    def proof_root(at):
+        return sha(sha(pad(le(at)), pad(le(1))), domain(b"\x08\0\0\0", fulu, MAINNET))
+
+    def asked(body, answers, name):
+        """Sends a request from a thread of its own; its answer goes to `answers` with the time it came."""
+        def run():
+            status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", body, "application/json")
+            answers.append((time.monotonic(), name, status, text))
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread
+
+    def valid(text, root):
+        try:
+            return bls.Verify(unhex(key), root, unhex(json.loads(text)["signature"]))
+        except (ValueError, KeyError):
+            return False
+
+    emu = Emulator()
+    assert emu.enable(MAINNET)[0] == 0x9000
+    emu.sock.close()  # the daemon takes the device from here
+    daemon = start_daemon(exe, arguments, url, "sync-proofs.log")
+    try:
+        key = json.loads(http("GET", url + "/api/v1/eth2/publicKeys")[1])[0]
+        status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", vote, "application/json")
+        assert status == 200, f"{status} {text[:80]}"
+        answers = []
+        threads = [asked(exit_request, answers, "exit")]
+        time.sleep(0.5)  # the exit is on the screen
+        # Lighthouse's client asks for the proofs of the next two epochs, and an aggregation slot
+        # proof is asked an epoch ahead.
+        threads.append(asked(proof(slot + 64), answers, "proof ahead"))
+        time.sleep(0.3)
+        aggregation = {"type": "AGGREGATION_SLOT", "fork_info": info, "aggregation_slot": {"slot": str(slot + 32)}}
+        threads.append(asked(aggregation, answers, "aggregation slot"))
+        time.sleep(0.3)
+        threads.append(asked(proof(slot + 1), answers, "proof of the slot"))
+        time.sleep(0.3)
+        emu.choose("Approve")
+        for thread in threads:
+            thread.join(60)
+        served = [(name, status) for _, name, status, _ in sorted(answers)]
+        texts = {name: text for _, name, _, text in answers}
+        check("sync proofs: after the press, the proof of the slot under way goes before the proofs asked ahead",
+              served == [("exit", 200), ("proof of the slot", 200), ("proof ahead", 200), ("aggregation slot", 200)]
+              and valid(texts["proof of the slot"], proof_root(slot + 1))
+              and valid(texts["proof ahead"], proof_root(slot + 64)), str(served))
+    finally:
+        daemon.terminate()
+        daemon.wait(20)
+        emu.stop()
+
+
 def start_daemon(exe, arguments, url, log_name):
     log = open(f"{WORK}/{log_name}", "w")
     daemon = subprocess.Popen([exe] + arguments, stdout=log, stderr=log)
@@ -2299,6 +2379,7 @@ def main():
     test_aggregate_without_fork_name()
     test_serving_order()
     test_randao_ahead()
+    test_sync_proof_order()
     test_combiner()
     print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
     return bool(FAILED)
