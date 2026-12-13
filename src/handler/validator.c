@@ -71,6 +71,19 @@ typedef struct {
  */
 #define FLASH_PAGE 512
 
+/*
+ * The states of the derived keys share a page, with a check over them all. A write of that page
+ * cut short leaves a check that does not match, and then no key reads as started. Without it, a
+ * cut could leave a key's byte erased, which is no state and could still be exported, or random,
+ * which could read as started. (Found with formal/Record.tla.)
+ */
+typedef struct {
+    uint8_t state[MAX_KEYS]; /* an install starts with KEY_NEW */
+    uint32_t check;
+} states_t;
+_Static_assert(sizeof(states_t) == MAX_KEYS + 4, "the states, then their check");
+_Static_assert(sizeof(states_t) <= FLASH_PAGE, "on one page");
+
 typedef struct {
     union {
         struct {
@@ -89,7 +102,7 @@ typedef struct {
         uint8_t import_page[FLASH_PAGE];
     };
     union {
-        uint8_t key_state[MAX_KEYS]; /* derived keys only; an install starts with KEY_NEW */
+        states_t states;
         uint8_t state_page[FLASH_PAGE];
     };
     union {
@@ -108,7 +121,8 @@ _Static_assert(sizeof(((nv_t *) 0)->shares[0]) == FLASH_PAGE, "a page for each s
 _Static_assert(sizeof(((nv_t *) 0)->marks[0][0]) == FLASH_PAGE, "a page for each copy");
 _Static_assert(sizeof(nv_t) == NV_PAGES * FLASH_PAGE, "nothing between the pages");
 
-/* A derived key on this install. A key never goes back to KEY_NEW. */
+/* A derived key on this install. Keys go back to KEY_NEW only all together, when a write of their
+ * page is cut short. */
 #define KEY_NEW     0 /* signs nothing: the app can't tell a new key from one with a past */
 #define KEY_SIGNING 1
 #define KEY_STOPPED 2 /* its record was exported: signs nothing until that record comes back */
@@ -181,13 +195,41 @@ static uint64_t le64(const uint8_t *p) {
     return v;
 }
 
-static uint32_t check_of(const mark_t *m) {
-    const uint8_t *p = (const uint8_t *) m;
+/* FNV-1a. */
+static uint32_t fnv1a(const void *data, size_t size) {
+    const uint8_t *p = (const uint8_t *) data;
     uint32_t h = 0x811c9dc5;
-    for (size_t i = 0; i < offsetof(mark_t, check); i++) {
+    for (size_t i = 0; i < size; i++) {
         h = (h ^ p[i]) * 0x01000193;
     }
     return h;
+}
+
+static uint32_t check_of(const mark_t *m) {
+    return fnv1a(m, offsetof(mark_t, check));
+}
+
+/* The states of the derived keys; all KEY_NEW when their check does not match. */
+static void read_states(states_t *s) {
+    memcpy(s, (const void *) &N_nv.states, sizeof(*s));
+    if (s->check != fnv1a(s->state, sizeof(s->state))) {
+        memset(s->state, KEY_NEW, sizeof(s->state));
+    }
+}
+
+static uint8_t key_state(uint32_t key) {
+    states_t s;
+    read_states(&s);
+    return s.state[key];
+}
+
+/* The whole page in one write, with its check. */
+static void set_key_state(uint32_t key, uint8_t state) {
+    states_t s;
+    read_states(&s);
+    s.state[key] = state;
+    s.check = fnv1a(s.state, sizeof(s.state));
+    nvm_write((void *) &N_nv.states, &s, sizeof(s));
 }
 
 /* A copy never written, as an install leaves it. */
@@ -358,8 +400,11 @@ static int check_duty(const uint8_t *d, uint32_t *key) {
     if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, d + 8, 32) != 0) {
         return SW_NOT_ENABLED;
     }
-    if (*key < MAX_KEYS && N_nv.key_state[*key] != KEY_SIGNING) {
-        return N_nv.key_state[*key] == KEY_STOPPED ? SW_STOPPED : SW_NOT_STARTED;
+    if (*key < MAX_KEYS) {
+        uint8_t state = key_state(*key);
+        if (state != KEY_SIGNING) {
+            return state == KEY_STOPPED ? SW_STOPPED : SW_NOT_STARTED;
+        }
     }
     return 0;
 }
@@ -435,7 +480,7 @@ int handler_get_mark(uint32_t key) {
     }
     memcpy(out, &m, offsetof(mark_t, check));
     out[sizeof(out) - 1] =
-        key < MAX_KEYS ? N_nv.key_state[key] : N_nv.shares[key - MAX_KEYS].share.present;
+        key < MAX_KEYS ? key_state(key) : N_nv.shares[key - MAX_KEYS].share.present;
     return io_send_response_pointer(out, sizeof(out), SW_OK);
 }
 
@@ -1417,17 +1462,17 @@ static void start_choice(bool approved) {
         return;
     }
     /* The record first: a write cut between the two leaves a key that does not sign. */
-    uint8_t state = KEY_SIGNING;
     if (g_record.floor) {
         store_mark(g_record.key, &g_record.mark);
     }
-    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    set_key_state(g_record.key, KEY_SIGNING);
     io_send_sw(SW_OK);
 }
 
 /*
  * A person starts a key on this install. With the key number alone, they say that the key is new:
- * it signs from the record of this install, an empty one. With a floor, they say what the key
+ * it signs from the record of this install, an empty one after an install, or the one it kept when
+ * a write of the page of states cut short stopped it. With a floor, they say what the key
  * signed last, as they noted it at the export or as a beacon explorer shows it for the validator:
  * the key then starts from that record, and refuses what it would refuse had it signed those
  * itself. A floor needs no tag, since it can only raise the record: the worst a wrong one does is
@@ -1443,11 +1488,11 @@ int handler_start_key(const uint8_t *d, size_t len) {
     if (g_pending) {
         return io_send_sw(SW_BUSY);
     }
-    if (key >= MAX_KEYS || N_nv.key_state[key] == KEY_SIGNING) {
+    if (key >= MAX_KEYS || key_state(key) == KEY_SIGNING) {
         return io_send_sw(SW_BAD_KEY);
     }
     /* A stopped key comes back with its record, shown on the screen, and no other way. */
-    if (N_nv.key_state[key] == KEY_STOPPED) {
+    if (key_state(key) == KEY_STOPPED) {
         return io_send_sw(SW_STOPPED);
     }
     if (!load_mark(key, &m)) {
@@ -1501,9 +1546,8 @@ static void export_choice(bool approved) {
         return;
     }
     /* The key stops before its record leaves, and the answer waits for the write. */
-    uint8_t state = KEY_STOPPED;
-    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
-    if (N_nv.key_state[g_record.key] != KEY_STOPPED) {
+    set_key_state(g_record.key, KEY_STOPPED);
+    if (key_state(g_record.key) != KEY_STOPPED) {
         io_send_sw(SW_BAD_STATE);
         return;
     }
@@ -1524,7 +1568,9 @@ int handler_export_record(uint32_t key) {
     if (N_nv.enabled != 1) {
         return io_send_sw(SW_NOT_ENABLED);
     }
-    if (N_nv.key_state[key] == KEY_NEW) {
+    /* Only a key started on this install, or stopped by its export, gives its record. */
+    uint8_t state = key_state(key);
+    if (state != KEY_SIGNING && state != KEY_STOPPED) {
         return io_send_sw(SW_NOT_STARTED);
     }
     if (!load_mark(key, &m)) {
@@ -1567,9 +1613,8 @@ static void record_choice(bool approved) {
         return;
     }
     /* The record first: a write cut between the two leaves a key that does not sign. */
-    uint8_t state = KEY_SIGNING;
     store_mark(g_record.key, &g_record.mark);
-    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);
+    set_key_state(g_record.key, KEY_SIGNING);
     io_send_sw(SW_OK);
 }
 
@@ -1655,9 +1700,10 @@ int handler_reset(void) {
     for (int i = 0; i < MAX_SHARES; i++) {
         nvm_write((void *) &N_nv.shares[i].share, &none, sizeof(none));
     }
-    uint8_t started[MAX_KEYS];
-    memset(started, KEY_SIGNING, sizeof(started));
-    nvm_write((void *) N_nv.key_state, started, sizeof(started));
+    states_t started;
+    memset(started.state, KEY_SIGNING, sizeof(started.state));
+    started.check = fnv1a(started.state, sizeof(started.state));
+    nvm_write((void *) &N_nv.states, &started, sizeof(started));
     forget_signing_sks();
     return io_send_sw(SW_OK);
 }

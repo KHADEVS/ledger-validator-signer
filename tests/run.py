@@ -203,6 +203,14 @@ def le(v):
     return struct.pack("<Q", int(v))
 
 
+def fnv1a(data):
+    """The app's check over a record and over the states of the derived keys."""
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
 def header(key, version, root):
     return struct.pack(">I", key) + version + root
 
@@ -1475,6 +1483,33 @@ def test_power_cut():
     check("power cut: and it is kept after a restart", votes(emu, key, (12, 13), (13, 14)) == [SLASHABLE, 0x9000])
     emu.stop()
 
+    # The page of the derived keys' states, cut short while it was written for any of them. Without
+    # a check over that page, a key never started could read as started (formal/Record.tla).
+    states = bytearray([1] * 32)
+    states[kept] = 2
+    state_page = page_of(clean, bytes(states) + struct.pack("<I", fnv1a(states)))
+    check("power cut: the states of the derived keys have a page to themselves, with a check", alone(state_page))
+    for name, fill in fills:
+        emu = restart([state_page], fill)
+        answers = votes(emu, key, (12, 13)) + votes(emu, witness, (21, 22)) + votes(emu, kept, (32, 33)) + [
+            emu.send(EXPORT, number)[1], emu.send(EXPORT, struct.pack(">I", kept))[1]]
+        ok = (answers == [NOT_STARTED] * 5 and emu.send(MARK, number) == (record[0][:32] + b"\0", 0x9000)
+              and votes(emu, SLOT, (42, 43)) == [0x9000])
+        check(f"power cut: the page of states left {name}: no derived key signs or gives its record, each keeps "
+              "its record, and a share still signs", ok, str([hex(sw) for sw in answers]))
+        if name != fills[-1][0]:
+            emu.stop()
+    _, sw, seen = ask(emu, START, number)
+    check("power cut: a press starts such a key again, from the record it kept, shown on the screen",
+          sw == 0x9000 and plain(shown(seen, "Votes")) == "source11,target12"
+          and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000], str(seen))
+    _, sw, seen = ask(emu, RECORD, export)
+    check("power cut: a key that was stopped takes its record back from its export",
+          sw == 0x9000 and plain(shown(seen, "Votes")) == "source31,target32"
+          and votes(emu, kept, (31, 32), (32, 33)) == [SLASHABLE, 0x9000], str(seen))
+    check("power cut: a key not started again still signs nothing", votes(emu, witness, (21, 22)) == [NOT_STARTED])
+    emu.stop()
+
     # Not what one cut leaves: no copy of these records can be read any more.
     emu = restart(copies(clean, (10, 11), (11, 12)) + copies(clean, (30, 31), (31, 32)) + copies(clean, (40, 41), (41, 42)))
     head = header(key, b"\0\0\0\1", root)
@@ -1506,15 +1541,6 @@ def test_power_cut():
           "and the records are still there",
           first == [NOT_ENABLED] * 2 and emu.enable(root)[0] == 0x9000
           and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000], str([hex(sw) for sw in first]))
-    emu.stop()
-
-    emu = restart([page_of(clean, bytes([1] * kept + [2] + [1] * (31 - kept)))])
-    first = votes(emu, key, (12, 13))
-    _, sw, seen = ask(emu, START, number)
-    check("power cut: the page of the key states can't be read: a derived key signs nothing until a press starts it, "
-          "and it starts from its record",
-          first == [NOT_STARTED] and sw == 0x9000 and plain(shown(seen, "Votes")) == "source11,target12"
-          and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000], str(seen))
     emu.stop()
 
 
