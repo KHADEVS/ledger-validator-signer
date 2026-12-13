@@ -1,23 +1,27 @@
-"""EIP-3076 files between the daemon and the slashing-protection commands of two validator clients,
-both ways, with the app in the emulator.
+"""EIP-3076 files between the daemon and the slashing-protection commands of validator clients,
+both ways, with the app in the emulator: Lighthouse's and Lodestar's, and Teku's and Prysm's when
+their paths are given.
 
 1. A derived key signs votes and blocks, and the daemon exports its record as an EIP-3076 file, for
-   Hoodi. Lighthouse's and Lodestar's commands import that file, and their own export of it holds
-   the same highest source, target and block slot.
-2. Given RUN, a run of devnet/run.sh that has ended and whose signer was the app in the emulator,
-   with the emulator's own recovery phrase: the files that the run's two validator clients kept
-   start the same keys on a fresh install. The screen shows the highest numbers of each file, and
-   the device refuses a vote at the file's highest target and a block at its highest slot, and
-   signs the next vote.
+   Hoodi. Each client's command imports that file, and its own export of it holds the same highest
+   source, target and block slot.
+2. Given RUN, a run that has ended and whose signer was the app in the emulator, with the
+   emulator's own recovery phrase: the files that the run's validator clients kept start the same
+   keys on a fresh install. The screen shows the highest numbers of each file, and the device
+   refuses a vote at the file's highest target and a block at its highest slot, and signs the
+   next vote. A client is taken if RUN holds its folder: vc-lighthouse, vc-lodestar, vc-teku or
+   vc-prysm. devnet/run.sh leaves the first two.
 
 Lodestar's command asks a beacon node for the network's genesis: a stand-in answers on
 127.0.0.1:9597, beside the node of devnet/run.sh on 9596. The emulator takes the ports of run.py,
 so nothing else may hold them.
 
-  LIGHTHOUSE=... LODESTAR=... DAEMON=... python tests/interop.py [RUN]
+  LIGHTHOUSE=... LODESTAR=... [TEKU=... PRYSM=...] DAEMON=... python tests/interop.py [RUN]
 
-Environment: as for run.py (APP, SPECULOS, WORK, DAEMON), and LIGHTHOUSE and LODESTAR, the paths of
-the clients' binaries. For RUN, the network's settings are read from devnet/params.sh."""
+Environment: as for run.py (APP, SPECULOS, WORK, DAEMON), and LIGHTHOUSE, LODESTAR, TEKU and PRYSM,
+the paths of the clients' binaries (Teku's needs Java, found as its script finds it: JAVA_HOME or
+the path; Prysm's is its validator binary). For RUN, the network's settings are read from
+devnet/params.sh."""
 import http.server
 import json
 import os
@@ -62,8 +66,18 @@ def sh(args):
     return done.returncode == 0, "\n    ".join(tail)
 
 
+# The clients, and where a run keeps each one's database.
+FOLDERS = {"Lighthouse": "vc-lighthouse", "Lodestar": "vc-lodestar", "Teku": "vc-teku", "Prysm": "vc-prysm/data"}
+
+
+def given():
+    """The clients whose paths are given."""
+    return [client for client in FOLDERS if os.environ.get(client.upper())]
+
+
 class Clients:
-    """The two clients' slashing-protection commands, for one network."""
+    """The clients' slashing-protection commands, for one network. Teku's and Prysm's need none:
+    they take the network from the file."""
 
     def __init__(self, lighthouse_network, lodestar_network):
         self.lighthouse_network, self.lodestar_network = lighthouse_network, lodestar_network
@@ -74,6 +88,23 @@ class Clients:
             os.makedirs(f"{datadir}/validators", exist_ok=True)
             return sh([os.environ["LIGHTHOUSE"], "account", "validator", "slashing-protection", command,
                        *self.lighthouse_network, "--datadir", datadir, file])
+        if client == "Teku":
+            where = "--from" if command == "import" else "--to"
+            return sh([os.environ["TEKU"], "slashing-protection", command, f"--data-path={datadir}", f"{where}={file}"])
+        if client == "Prysm":
+            args = [os.environ["PRYSM"], "slashing-protection-history", command, "--accept-terms-of-use",
+                    f"--datadir={datadir}"]
+            if command == "import":
+                return sh(args + [f"--slashing-protection-json-file={file}"])
+            # Prysm writes its export in a folder, under a name of its own.
+            folder = f"{file}.d"
+            os.makedirs(folder, exist_ok=True)
+            ok, said = sh(args + [f"--slashing-protection-export-dir={folder}"])
+            written = [name for name in os.listdir(folder) if name.endswith(".json")]
+            if ok and len(written) == 1:
+                shutil.copy(f"{folder}/{written[0]}", file)
+                return True, said
+            return False, f"{said}\n    written: {written}"
         return sh([os.environ["LODESTAR"], "validator", "slashing-protection", command, *self.lodestar_network,
                    "--dataDir", datadir, "--file", file, "--beaconNodes", f"http://{STAND_IN}",
                    "--logFile", "none"])
@@ -85,8 +116,8 @@ def highest(file, pubkey):
     votes, blocks = [], []
     for entry in json.load(open(file))["data"]:
         if entry["pubkey"].lower() == "0x" + pubkey.hex():
-            votes += [(int(v["source_epoch"]), int(v["target_epoch"])) for v in entry["signed_attestations"]]
-            blocks += [int(b["slot"]) for b in entry["signed_blocks"]]
+            votes += [(int(v["source_epoch"]), int(v["target_epoch"])) for v in entry.get("signed_attestations", [])]
+            blocks += [int(b["slot"]) for b in entry.get("signed_blocks", [])]
     return (max((s for s, _ in votes), default=None), max((t for _, t in votes), default=None),
             max(blocks, default=None), len(votes), len(blocks))
 
@@ -115,8 +146,9 @@ def daemon_file_taken_by_clients():
     ours = highest(name + ".json", pubkey)
     run.check("interop: the daemon's file holds the key's highest vote and block, one of each",
               code == 0 and ours == (5, 7, 77, 1, 1), f"{err} {ours}")
-    for client in ("Lighthouse", "Lodestar"):
+    for client in given():
         db = f"{FOLDER}/{client.lower()}-db"
+        os.makedirs(db, exist_ok=True)
         ok, said = clients.run(client, "import", db, name + ".json")
         run.check(f"interop: {client}'s command imports the daemon's file", ok, said)
         again = f"{FOLDER}/{client.lower()}-again.json"
@@ -136,17 +168,20 @@ def run_files_start_keys(run_dir):
     Genesis.answer = {"genesis_time": "0", "genesis_validators_root": root_hex, "genesis_fork_version": "0x10000d1d"}
     clients = Clients(["--testnet-dir", f"{run_dir}/lighthouse-testnet"], ["--network", "dev", *params])
     files = {}
-    for client in ("Lighthouse", "Lodestar"):
+    for client in given():
+        if not os.path.isdir(f"{run_dir}/{FOLDERS[client]}"):
+            continue
         db = f"{FOLDER}/{client.lower()}-run"
-        shutil.copytree(f"{run_dir}/vc-{client.lower()}", db)
+        shutil.copytree(f"{run_dir}/{FOLDERS[client]}", db)
         ok, said = clients.run(client, "export", db, f"{db}.json")
         run.check(f"interop: {client}'s client wrote its file of the run", ok, said)
         if ok:
             files[client] = f"{db}.json"
-    emu = run.Emulator(started=False)
-    assert emu.enable(root)[0] == 0x9000
-    keys = {emu.pubkey(key): key for key in range(16)}
     for client, file in files.items():
+        # A fresh install for each client's file: two clients may have run the same keys.
+        emu = run.Emulator(started=False)
+        assert emu.enable(root)[0] == 0x9000
+        keys = {emu.pubkey(key): key for key in range(32)}
         held = sorted({keys[bytes.fromhex(e["pubkey"][2:])] for e in json.load(open(file))["data"]
                        if bytes.fromhex(e["pubkey"][2:]) in keys})
         run.check(f"interop: {client}'s file holds keys of this device", held != [], file)
@@ -168,7 +203,7 @@ def run_files_start_keys(run_dir):
             if slot is not None:
                 run.check(f"interop: key {key} refuses a block at the file's highest slot",
                           emu.send(run.BLOCK, block(key, root, slot))[1] == run.SLASHABLE)
-    emu.stop()
+        emu.stop()
 
 
 def main():
