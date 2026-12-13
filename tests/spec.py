@@ -16,6 +16,9 @@ the device computed is then the published one.
 - ForkData, the network's part of every domain. The app takes a network only from a person, so each
   vector's genesis root is enabled with a press, the screen must show it in full, and a RANDAO reveal
   is signed under the vector's fork version: it must verify under a domain made of the vector's root;
+- DepositMessage, whose domain names no network. The release build puts the device's own key in a
+  deposit and asks on the screen, so the vectors, other keys' deposits, go through a command that
+  only the test build has;
 - PayloadAttestationData, from Gloas on: the vote of the payload timeliness committee;
 - ProposerPreferences, from Gloas on, each after its fee recipient and gas limit are approved with a
   press: the screen must show them;
@@ -55,8 +58,8 @@ import yaml
 import run
 from run import (ATTEST, BAD_DUTY, BEFORE_ELECTRA, BEGIN, BLOCK, CONTRIBUTION, ELECTRA, END, ENVELOPE, EXIT, GLOAS,
                  PAYLOAD_ATTESTATION, PREFERENCES, RANDAO, RESET, SELF_BUILD, SET_FEE, SLASHABLE, SYNC_SELECTION,
-                 TEST_ENVELOPE, WORK, Emulator, aggregate_root, attestation, bitlist_root, bls, check, domain, header,
-                 le, merkle, pad, send_aggregate, sha, shown, signature_root, unhex)
+                 TEST_DEPOSIT, TEST_ENVELOPE, WORK, Emulator, aggregate_root, attestation, bitlist_root, bls, check,
+                 domain, header, le, merkle, pad, send_aggregate, sha, shown, signature_root, unhex)
 
 RELEASE = "v1.7.0-beta.6"
 ARCHIVES = {  # preset: SHA-256 of its archive in that release
@@ -65,7 +68,7 @@ ARCHIVES = {  # preset: SHA-256 of its archive in that release
 }
 SPEC = os.path.abspath(os.environ.get("SPEC", f"{run.DATA}/consensus-specs"))
 CONTAINERS = ("AttestationData", "BeaconBlockHeader", "AggregateAndProof", "ContributionAndProof",
-              "SyncAggregatorSelectionData", "VoluntaryExit", "ForkData", "PayloadAttestationData",
+              "SyncAggregatorSelectionData", "VoluntaryExit", "ForkData", "DepositMessage", "PayloadAttestationData",
               "ProposerPreferences", "ExecutionPayloadEnvelope", "ExecutionPayload", "ExecutionRequests")
 ORDER = ("phase0", "altair", "bellatrix", "capella", "deneb", "electra", "fulu", "gloas")
 # How an aggregate is laid out in each fork. A fork that is not named here comes after Gloas.
@@ -75,6 +78,7 @@ LAYOUT_NAME = {BEFORE_ELECTRA: " before Electra", ELECTRA: " since Electra", GLO
 # The duties are sent for one network and one fork version: any will do, the domain is made from them.
 ROOT, VERSION = bytes(range(32)), b"\x05\0\0\0"
 PROPOSER, ATTESTER, REVEAL, EXIT_DOMAIN, AGGREGATE = b"\0\0\0\0", b"\1\0\0\0", b"\2\0\0\0", b"\4\0\0\0", b"\6\0\0\0"
+DEPOSIT_DOMAIN = b"\3\0\0\0"
 SYNC_PROOF, SYNC_CONTRIBUTION = b"\x08\0\0\0", b"\x09\0\0\0"
 BUILDER, PTC, PREFERRED = b"\x0b\0\0\0", b"\x0c\0\0\0", b"\x0d\0\0\0"
 KEYS = 32  # the derived keys of the app
@@ -496,6 +500,16 @@ def main():
     report("ForkData", found, wrong, "; each network was enabled on the screen, which showed its root in full")
     assert emu.enable(ROOT)[0] == 0x9000
 
+    # A deposit's domain names no network: the genesis fork version and a zero genesis_validators_root.
+    found, wrong, deposits, depositor = vectors("DepositMessage"), [], [], emu.pubkey(8)
+    for m, root, _ in found[0]:
+        message = unhex(m["pubkey"]) + unhex(m["withdrawal_credentials"]) + le(m["amount"])
+        sig, sw = emu.send(TEST_DEPOSIT, header(8, VERSION, ROOT) + message)
+        deposits.append((root, sig))
+        if sw != 0x9000 or not bls.Verify(depositor, sha(root, domain(DEPOSIT_DOMAIN, VERSION, bytes(32))), sig):
+            wrong.append(f"0x{root.hex()[:16]}: {sw:#06x}")
+    report("DepositMessage", found, wrong, "; other keys' deposits, through a command of the test build")
+
     found, wrong = vectors("PayloadAttestationData"), []
     for m, root, _ in found[0]:
         flags = bytes([int(m["payload_present"]), int(m["blob_data_available"])])
@@ -533,6 +547,10 @@ def main():
     (_, sig), (other, _) = reveals[0], reveals[1]
     check("a reveal signed for one network does not verify under another vector's root",
           not bls.Verify(public, sha(pad(epoch), REVEAL + other[:28]), sig))
+    (root, sig), (other, _) = deposits[0], deposits[1]
+    check("a deposit's signature does not verify over another vector's root, nor under a domain that names the network",
+          not bls.Verify(depositor, sha(other, domain(DEPOSIT_DOMAIN, VERSION, bytes(32))), sig)
+          and not bls.Verify(depositor, sha(root, domain(DEPOSIT_DOMAIN, VERSION, ROOT)), sig))
     if envelopes:
         (_, fields), (other, _) = envelopes[0], envelopes[1]
         sig, sw = emu.send(TEST_ENVELOPE, header(7, VERSION, ROOT) + fields)
