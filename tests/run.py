@@ -4,7 +4,9 @@ With --release, checks instead that a release build has no test command.
 - enabling: the screen names the network, and the host cannot swap it during the approval;
 - remote-signing API examples, every duty that has a published signingRoot: the signature must verify against it;
 - aggregates of every size, checked against a signing root computed here;
-- exits (a press each time) and builder registrations (only for the approved fee recipient);
+- exits and deposits (a press each time, the deposit's withdrawal credentials on the screen; a
+  question left a minute is answered no) and builder registrations (only for the approved fee
+  recipient);
 - Gloas: payload timeliness votes, the envelope of a payload the validator built itself (and no
   other builder's), and a proposer's preferences (only for the approved fee recipient and gas limit);
 - EIP-3076 interchange tests, minimal strategy: every accept and refuse must match;
@@ -20,7 +22,8 @@ With --release, checks instead that a release build has no test command.
   press starts it, the export of its record stops it, and only its own export starts it again;
 - the daemon: the same API examples over HTTP, with the device behind it; an exit is signed with
   Capella's fork version (EIP-7044), whatever fork the request carries; an aggregate that names no
-  fork, as Lighthouse sends it, is hashed Gloas's way under Gloas's fork version, Electra's before.
+  fork, as Lighthouse sends it, is hashed Gloas's way under Gloas's fork version, Electra's before;
+  requests that wait for the device go a block first, and one whose client left is not signed.
 
 Environment: APP (the .elf), SPECULOS (the command), DATA (see fetch.sh), WORK (a scratch folder),
 DAEMON (the daemon's binary; without it, the daemon is not tested), STOP_AT_FIRST_FAILURE (any
@@ -65,7 +68,9 @@ AGGREGATION_SLOT, RANDAO, SYNC_MESSAGE, SYNC_SELECTION = 0x27, 0x28, 0x29, 0x2A
 BEGIN, BITS, END, EXIT, SET_FEE, REGISTRATION = 0x2C, 0x2D, 0x2E, 0x30, 0x31, 0x32
 GET_IMPORT_KEY, IMPORT_SHARE, BAD_IMPORT = 0x33, 0x34, 0xB107
 START, EXPORT, RECORD, NOT_STARTED, STOPPED, UNREADABLE = 0x35, 0x36, 0x37, 0xB108, 0xB109, 0xB10A
+UNANSWERED = 0xB10B
 PAYLOAD_ATTESTATION, ENVELOPE, PREFERENCES, TEST_ENVELOPE = 0x38, 0x39, 0x3A, 0x3F
+DEPOSIT, TEST_DEPOSIT = 0x3B, 0x3E
 SELF_BUILD = 2**64 - 1  # BUILDER_INDEX_SELF_BUILD: the proposer built the payload itself
 PAGE = 512  # a flash page of the Nano S Plus
 # A recovery phrase that is not the emulator's own: the test phrase of BIP-39.
@@ -518,6 +523,82 @@ def test_registration(emu):
           emu.send(REGISTRATION, header(key, genesis, root) + fee + le(gas + 1) + le(stamp))[1] == SETTING)
     check("another network is refused",
           emu.send(REGISTRATION, header(key, genesis, secrets.token_bytes(32)) + fee + le(gas) + le(stamp))[1] == NOT_ENABLED)
+
+
+def deposit_root(pk, credentials, amount, version):
+    """The signing root of a DepositMessage, under the genesis fork version and a zero root."""
+    message = merkle([sha(pk[:32], pad(pk[32:])), credentials, pad(le(amount))], 4)
+    return sha(message, domain(b"\3\0\0\0", version, bytes(32)))
+
+
+def test_deposit(emu):
+    """A deposit is asked on the screen every time, which shows the amount, the withdrawal
+    credentials in full and the network. Credentials that allow no withdrawal are refused, and so is
+    a genesis fork version that is not the one of a network the device knows by name."""
+    doc = yaml.safe_load(open(f"{DATA}/remote-signing-api/signing/paths/sign.yaml"))
+    v = doc["post"]["requestBody"]["content"]["application/json"]["examples"]["DEPOSIT"]["value"]
+    d = v["deposit"]
+    example = (unhex(d["pubkey"]), unhex(d["withdrawal_credentials"]), int(d["amount"]),
+               unhex(d["genesis_fork_version"]))
+    check("the deposit root computed here is the published one", deposit_root(*example) == unhex(v["signingRoot"]))
+    assert emu.send(RESET)[1] == 0x9000 and emu.enable(HOODI)[0] == 0x9000
+    key, pk, hoodi = 2, emu.pubkey(2), bytes.fromhex("10000910")
+    sig, sw = emu.send(TEST_DEPOSIT, header(key, example[3], HOODI) + example[0] + example[1] + le(example[2]))
+    check("test build: the API's example of a deposit, another key's, is signed for its published root",
+          sw == 0x9000 and bls.Verify(pk, unhex(v["signingRoot"]), sig))
+
+    address = secrets.token_bytes(20)
+    credentials = b"\1" + bytes(11) + address
+    deposit = header(key, hoodi, HOODI) + credentials + le(32 * 10**9)
+    check("a deposit can be rejected", ask(emu, DEPOSIT, deposit, "Reject")[1] == DENIED)
+    sig, sw, seen = ask(emu, DEPOSIT, deposit)
+    check("a deposit is signed once approved, with the device's own key in it",
+          sw == 0x9000 and bls.Verify(pk, deposit_root(pk, credentials, 32 * 10**9, hoodi), sig), f"{sw:04X}")
+    check("the screen shows the amount, the withdrawal credentials in full and the network",
+          shown(seen, "Amount") == "32 ETH" and shown(seen, "Withdrawal").lower() == "0x" + credentials.hex()
+          and shown(seen, "Network") == "Hoodi", str(seen))
+    compounding = b"\2" + bytes(11) + address
+    sig, sw, seen = ask(emu, DEPOSIT, header(key, hoodi, HOODI) + compounding + le(1_500_000_000))
+    check("compounding credentials, and 1.5 ETH shown as such",
+          sw == 0x9000 and shown(seen, "Amount") == "1.5 ETH"
+          and bls.Verify(pk, deposit_root(pk, compounding, 1_500_000_000, hoodi), sig), str(seen))
+    bls_key = b"\0" + secrets.token_bytes(31)
+    sig, sw, seen = ask(emu, DEPOSIT, header(key, hoodi, HOODI) + bls_key + le(10**9 + 1))
+    check("BLS credentials, and an amount to the Gwei",
+          sw == 0x9000 and shown(seen, "Amount") == "1.000000001 ETH"
+          and bls.Verify(pk, deposit_root(pk, bls_key, 10**9 + 1, hoodi), sig), str(seen))
+    for name, data in (
+            ("credentials of no known kind", header(key, hoodi, HOODI) + b"\3" + bytes(11) + address),
+            ("an address not preceded by 11 zero bytes", header(key, hoodi, HOODI) + b"\1" + bytes(10) + b"\1" + address),
+            ("another network's genesis fork version", header(key, bytes(4), HOODI) + credentials)):
+        sw = emu.send(DEPOSIT, data + le(32 * 10**9))[1]
+        check(f"a deposit with {name} is refused before the screen", sw == BAD_DUTY and "is ready" in emu.screen(),
+              f"{sw:04X}")
+    other, version = secrets.token_bytes(32), secrets.token_bytes(4)
+    assert emu.enable(other)[0] == 0x9000
+    sig, sw, seen = ask(emu, DEPOSIT, header(key, version, other) + credentials + le(32 * 10**9))
+    check("on a network the device does not know by name, the screen shows the genesis fork version",
+          sw == 0x9000 and shown(seen, "Network").lower() == "genesis fork 0x" + version.hex()
+          and bls.Verify(pk, deposit_root(pk, credentials, 32 * 10**9, version), sig), str(seen))
+
+
+def test_unanswered(emu):
+    """A question left on the screen for a minute is answered no, with a status of its own, and the
+    device signs again: an exit that nobody approves does not hold the other duties for longer."""
+    root, capella = secrets.token_bytes(32), bytes.fromhex("03000000")
+    assert emu.send(RESET)[1] == 0x9000 and emu.enable(root)[0] == 0x9000
+    emu.sock.settimeout(120)
+    start = time.monotonic()
+    emu.write(EXIT, header(0, capella, root) + le(5) + le(7))
+    time.sleep(1)
+    shown_first = emu.screen()
+    sw = emu.answer()[1]
+    waited = time.monotonic() - start
+    emu.sock.settimeout(60)
+    check("an exit left a minute on the screen is answered no, as unanswered",
+          "Exit" in shown_first and sw == UNANSWERED and 59 <= waited <= 70 and "is ready" in emu.screen(),
+          f"{sw:04X} after {waited:.1f} s, first {shown_first!r}")
+    check("and the device signs again", emu.send(RANDAO, header(0, capella, root) + le(5))[1] == 0x9000)
 
 
 def test_gloas(emu):
@@ -1481,6 +1562,30 @@ def test_daemon():
             check(f"daemon: {name} under a fork's name the daemon does not know is 400", status == 400,
                   f"{status} {body[:80]}")
         check("daemon: aggregates that name the fork in small letters signed", small == 2, f"{small} aggregates")
+        # A deposit for one of the device's keys, approved on the screen. The examples' network is
+        # not one the device knows by name: the daemon has it from its options.
+        d = dict(examples["DEPOSIT"]["value"]["deposit"], pubkey=keys[3], genesis_fork_version="0x" + genesis.hex(),
+                 withdrawal_credentials="0x01" + "00" * 11 + fee.hex(), amount=str(32 * 10**9))
+        deposit = {"type": "DEPOSIT", "deposit": d}
+        answer = []
+        thread = threading.Thread(target=lambda: answer.append(
+            http("POST", f"{url}/api/v1/eth2/sign/{keys[3]}", deposit, "application/json")))
+        thread.start()
+        time.sleep(0.5)
+        seen = emu.choose("Approve")
+        thread.join(120)
+        status, body = answer[0]
+        expected = deposit_root(unhex(keys[3]), unhex(d["withdrawal_credentials"]), 32 * 10**9, genesis)
+        ok = status == 200 and bls.Verify(unhex(keys[3]), expected, unhex(json.loads(body)["signature"]))
+        check("daemon: a deposit for one of the device's keys is signed once approved, the network shown by its version",
+              ok and shown(seen, "Network").lower() == "genesis fork 0x" + genesis.hex(), "" if ok else f"{status} {body[:80]}")
+        elsewhere = dict(deposit, deposit=dict(d, genesis_fork_version="0x12345678"))
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[3]}", elsewhere)
+        check("daemon: a deposit under a genesis fork version the daemon does not know is 400, and says what to give",
+              status == 400 and "--genesis-validators-root" in body, f"{status} {body[:80]}")
+        other = dict(deposit, deposit=dict(d, pubkey=keys[4]))
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[3]}", other)
+        check("daemon: a deposit for another key than the one asked is 400", status == 400, f"{status} {body[:80]}")
         again = examples["ATTESTATION"]["value"]
         status, body = http("POST", f"{url}/api/v1/eth2/sign/{used['ATTESTATION']}", again)
         check("daemon: the same attestation again is 412", status == 412, f"{status} {body[:60]}")
@@ -1636,6 +1741,116 @@ def test_aggregate_without_fork_name():
               *signed_over(unnamed(version, version, 0, network), unhex(example["signingRoot"])))
     finally:
         daemon.terminate()
+        emu.stop()
+
+
+def test_serving_order():
+    """The device signs one request at a time, and an exit holds it until the press. The requests
+    that come meanwhile wait in the daemon, which then serves a block before a vote asked earlier.
+    A client that leaves while its vote waits is not signed for: asked again, the same vote is
+    signed, where a vote signed for nobody would stay in the device's record and be refused."""
+    exe = os.environ.get("DAEMON")
+    if not exe:
+        print("skip the order of service: DAEMON is not set")
+        return
+    url, port = "http://127.0.0.1:9100", 9100
+    arguments = ["--device", "127.0.0.1:9999", "--listen", f"127.0.0.1:{port}", "--keys", "1"]
+    fulu = bytes.fromhex("06000000")
+    info = {"fork": {"previous_version": "0x05000000", "current_version": "0x" + fulu.hex(), "epoch": "411392"},
+            "genesis_validators_root": "0x" + MAINNET.hex()}
+    epoch = 420000
+
+    def exit_request():
+        return {"type": "VOLUNTARY_EXIT", "fork_info": info,
+                "voluntary_exit": {"epoch": str(epoch), "validator_index": "123456"}}
+
+    def vote_request(target):
+        data = {"slot": str(32 * target), "index": "0", "beacon_block_root": "0x" + "22" * 32,
+                "source": {"epoch": str(target - 1), "root": "0x" + "33" * 32},
+                "target": {"epoch": str(target), "root": "0x" + "44" * 32}}
+        return {"type": "ATTESTATION", "fork_info": info, "attestation": data}
+
+    def vote_root(target):
+        body = attestation(32 * target, 0, b"\x22" * 32, target - 1, b"\x33" * 32, target, b"\x44" * 32)
+        return sha(data_root(body), domain(b"\1\0\0\0", fulu, MAINNET))
+
+    def block_request(slot):
+        header = {"slot": str(slot), "proposer_index": "7", "parent_root": "0x" + "55" * 32,
+                  "state_root": "0x" + "66" * 32, "body_root": "0x" + "77" * 32}
+        return {"type": "BLOCK_V2", "fork_info": info, "beacon_block": {"version": "FULU", "block_header": header}}
+
+    def block_root(slot):
+        header = merkle([pad(le(slot)), pad(le(7)), b"\x55" * 32, b"\x66" * 32, b"\x77" * 32], 8)
+        return sha(header, domain(b"\0\0\0\0", fulu, MAINNET))
+
+    def asked(body, answers, name):
+        """Sends a request from a thread of its own; its answer goes to `answers` with the time it came."""
+        def run():
+            status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", body, "application/json")
+            answers.append((time.monotonic(), name, status, text))
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread
+
+    def valid(text, root):
+        try:
+            return bls.Verify(unhex(key), root, unhex(json.loads(text)["signature"]))
+        except (ValueError, KeyError):
+            return False
+
+    emu = Emulator()
+    assert emu.enable(MAINNET)[0] == 0x9000
+    emu.sock.close()  # the daemon takes the device from here
+    daemon = start_daemon(exe, arguments, url, "order.log")
+    try:
+        key = json.loads(http("GET", url + "/api/v1/eth2/publicKeys")[1])[0]
+        answers = []
+        threads = [asked(exit_request(), answers, "exit")]
+        time.sleep(0.5)  # the exit is on the screen
+        threads.append(asked(vote_request(epoch + 1), answers, "vote"))
+        time.sleep(0.3)
+        threads.append(asked(block_request(32 * (epoch + 1) + 5), answers, "block"))
+        time.sleep(0.3)
+        up = http("GET", url + "/upcheck")
+        check("order: while an exit waits for its press, nothing else is signed, and the daemon still answers",
+              answers == [] and up == (200, "OK"), f"{answers} {up}")
+        emu.choose("Approve")
+        for thread in threads:
+            thread.join(60)
+        served = [(name, status) for _, name, status, _ in sorted(answers)]
+        texts = {name: text for _, name, _, text in answers}
+        check("order: after the press, the block is signed before the vote that came first",
+              served == [("exit", 200), ("block", 200), ("vote", 200)]
+              and valid(texts["block"], block_root(32 * (epoch + 1) + 5))
+              and valid(texts["vote"], vote_root(epoch + 1)), str(served))
+
+        # A client that leaves while its vote waits behind another exit.
+        answers = []
+        exiting = asked(exit_request(), answers, "exit")
+        time.sleep(0.5)
+        vote = vote_request(epoch + 2)
+        body = json.dumps(vote).encode()
+        leaving = socket.create_connection(("127.0.0.1", port))
+        leaving.sendall(f"POST /api/v1/eth2/sign/{key} HTTP/1.1\r\nHost: signer\r\nAccept: application/json\r\n"
+                        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        time.sleep(0.3)
+        leaving.close()
+        time.sleep(0.3)
+        emu.choose("Approve")
+        exiting.join(60)
+        status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", vote, "application/json")
+        check("order: a vote whose client left while it waited is not signed: asked again, it is signed",
+              status == 200 and valid(text, vote_root(epoch + 2)), f"{status} {text[:80]}")
+        status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", vote, "application/json")
+        check("order: control, the same vote once more is refused by the device's record", status == 412,
+              f"{status} {text[:80]}")
+        with open(f"{WORK}/order.log") as log:
+            said = log.read()
+        check("order: the daemon says which request it left out", "ATTESTATION for 0x" in said
+              and "not signed, its client left" in said, said[-200:])
+    finally:
+        daemon.terminate()
+        daemon.wait(20)
         emu.stop()
 
 
@@ -1801,7 +2016,8 @@ def test_release():
     root = secrets.token_bytes(32)
     check("the app answers", emu.send(ATTEST, vote(0, root, 0, 1))[1] == NOT_ENABLED)
     for name, ins, data in (("import", IMPORT, bytes(62)), ("reset", RESET, b""), ("share", SHARE, bytes(200)),
-                            ("envelope of any builder", TEST_ENVELOPE, bytes(176))):
+                            ("envelope of any builder", TEST_ENVELOPE, bytes(176)),
+                            ("deposit of any key", TEST_DEPOSIT, bytes(128))):
         check(f"no {name} command", emu.send(ins, data)[1] == UNKNOWN_COMMAND)
     emu.write(GET_IMPORT_KEY)
     emu.choose("Approve")
@@ -1836,6 +2052,8 @@ def main():
     test_api_examples(emu)
     test_aggregates(emu)
     test_registration(emu)
+    test_deposit(emu)
+    test_unanswered(emu)
     test_gloas(emu)
     test_eip3076(emu)
     test_threshold(emu)
@@ -1849,6 +2067,7 @@ def main():
     test_daemon()
     test_exit_version()
     test_aggregate_without_fork_name()
+    test_serving_order()
     test_combiner()
     print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
     return bool(FAILED)

@@ -103,6 +103,10 @@ int apdu_dispatcher(const command_t *cmd) {
                        ? handler_sign_preferences(cmd->data)
                        : io_send_sw(SW_WRONG_DATA_LENGTH);
 
+        case SIGN_DEPOSIT:
+            return size_is(cmd, DUTY_HEADER + DEPOSIT_SIZE) ? handler_sign_deposit(cmd->data)
+                                                            : io_send_sw(SW_WRONG_DATA_LENGTH);
+
         case GET_IMPORT_KEY:
             return size_is(cmd, 0) ? handler_get_import_key() : io_send_sw(SW_WRONG_DATA_LENGTH);
 
@@ -139,6 +143,11 @@ int apdu_dispatcher(const command_t *cmd) {
         case TEST_SIGN_ENVELOPE:
             return size_is(cmd, DUTY_HEADER + ENVELOPE_SIZE)
                        ? handler_test_sign_envelope(cmd->data)
+                       : io_send_sw(SW_WRONG_DATA_LENGTH);
+
+        case TEST_SIGN_DEPOSIT:
+            return size_is(cmd, DUTY_HEADER + 48 + DEPOSIT_SIZE)
+                       ? handler_test_sign_deposit(cmd->data)
                        : io_send_sw(SW_WRONG_DATA_LENGTH);
 #endif
 

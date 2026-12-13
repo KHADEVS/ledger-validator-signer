@@ -26,3 +26,5 @@
 #define SW_STOPPED 0xB109
 /* A key whose record can't be read: no copy of it is valid. It signs no vote and no block. */
 #define SW_UNREADABLE 0xB10A
+/* A question left on the screen without an answer for a minute: answered no. */
+#define SW_TIMEOUT 0xB10B

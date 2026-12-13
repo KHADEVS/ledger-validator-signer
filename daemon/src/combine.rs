@@ -6,9 +6,11 @@ use bls12_381::{pairing, G1Affine, G2Affine, G2Projective, Scalar};
 use sha2::Sha256;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+/// How often a request to a signer looks whether the one it is made for still waits.
+const TICK: Duration = Duration::from_millis(20);
 
 /// The signature of the key from partial ones, each with the number of its share.
 pub fn combine(parts: &[(u8, [u8; 96])]) -> Option<[u8; 96]> {
@@ -56,7 +58,15 @@ pub fn subsets(count: usize, size: usize) -> Vec<Vec<usize>> {
 }
 
 /// A plain HTTP request to a signer on the operator's own network: the status and the body.
-pub fn http(method: &str, url: &str, body: &str, timeout: Duration) -> io::Result<(u16, String)> {
+/// Dropped as soon as `left` says the one it is made for has stopped waiting: the signer sees its
+/// connection closed.
+pub fn http(
+    method: &str,
+    url: &str,
+    body: &str,
+    timeout: Duration,
+    left: &(dyn Fn() -> bool + Sync),
+) -> io::Result<(u16, String)> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| io::Error::other("an http:// address is expected"))?;
@@ -65,7 +75,6 @@ pub fn http(method: &str, url: &str, body: &str, timeout: Duration) -> io::Resul
         None => (rest, "/"),
     };
     let mut stream = TcpStream::connect(host)?;
-    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
@@ -73,8 +82,33 @@ pub fn http(method: &str, url: &str, body: &str, timeout: Duration) -> io::Resul
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer)?;
+    stream.set_read_timeout(Some(TICK))?;
+    let start = Instant::now();
+    let mut answer = Vec::new();
+    let mut buffer = [0u8; 16 << 10];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => answer.extend_from_slice(&buffer[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if left() {
+                    return Err(io::Error::other("the validator client left"));
+                }
+                if start.elapsed() >= timeout {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer
         .split_once("\r\n\r\n")
         .ok_or_else(|| io::Error::other("not an HTTP answer"))?;

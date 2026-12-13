@@ -11,6 +11,8 @@ pub const SETTING: u16 = 0xB106;
 pub const NOT_STARTED: u16 = 0xB108;
 pub const STOPPED: u16 = 0xB109;
 pub const UNREADABLE: u16 = 0xB10A;
+/// A question left on the screen for a minute without an answer, answered no by the app.
+pub const UNANSWERED: u16 = 0xB10B;
 pub const DENIED: u16 = 0x6985;
 /// The device is locked. Its OS answers this itself: the app does not see the command.
 pub const LOCKED: u16 = 0x5515;
@@ -33,6 +35,7 @@ pub const REGISTRATION: u8 = 0x32;
 pub const PAYLOAD_ATTESTATION: u8 = 0x38;
 pub const ENVELOPE: u8 = 0x39;
 pub const PREFERENCES: u8 = 0x3A;
+pub const DEPOSIT: u8 = 0x3B;
 /// The app refuses the duty as written: here, an envelope of another builder's payload.
 pub const BAD_DUTY: u16 = 0xB105;
 

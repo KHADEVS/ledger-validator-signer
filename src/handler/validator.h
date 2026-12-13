@@ -34,7 +34,10 @@ int handler_sign_registration(const uint8_t *data);
 #define ENVELOPE_SIZE 136
 /* dependent_root 32 | proposal_slot 8 | validator_index 8 | fee recipient 20 | gas limit 8 */
 #define PREFERENCES_SIZE 76
+/* withdrawal_credentials 32 | amount 8, in Gwei */
+#define DEPOSIT_SIZE 40
 int handler_sign_payload_attestation(const uint8_t *data);
+int handler_sign_deposit(const uint8_t *data);
 int handler_sign_envelope(const uint8_t *data);
 int handler_sign_preferences(const uint8_t *data);
 
@@ -60,4 +63,5 @@ int handler_import_record(const uint8_t *data);
 int handler_import_mark(const uint8_t *data);
 int handler_reset(void);
 int handler_test_sign_envelope(const uint8_t *data);
+int handler_test_sign_deposit(const uint8_t *data);
 #endif

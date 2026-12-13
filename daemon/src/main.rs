@@ -11,14 +11,14 @@
 
 mod combine;
 mod device;
+mod http;
 mod ssz;
 mod usb;
 
 use device::Device;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
-use tiny_http::{Header, Method, Request, Response, Server};
 
 /// The device numbers the slots of imported shares after its own keys.
 const FIRST_SLOT: u32 = 32;
@@ -27,7 +27,7 @@ const SLOTS: u32 = 4;
 const WAIT: Duration = Duration::from_secs(150);
 /// The largest request read. Since Gloas an envelope carries a whole execution payload: a block's
 /// transactions can run to megabytes, and twice that written in hex.
-const BODY_LIMIT: u64 = 64 << 20;
+const BODY_LIMIT: usize = 64 << 20;
 /// Capella's fork version on the networks the device shows by name: Mainnet, Hoodi and Sepolia,
 /// by genesis_validators_root.
 const CAPELLA: [(&str, [u8; 4]); 3] = [
@@ -94,6 +94,9 @@ enum Failure {
     /// 403: the person at the device chose Reject. It is not a fault of the signer: a client that
     /// asks again after a 500, as Nimbus's does, would put the question back on the screen.
     Rejected,
+    /// 403 too: nobody answered the question on the device within a minute, and the app answered
+    /// no. Asked again, it would block the device for another minute.
+    Unanswered,
     /// 500: the device refused for another reason, or did not answer.
     Device(String),
 }
@@ -209,6 +212,7 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
             bad("the device has approved another fee recipient or gas limit")
         }
         Ok((_, device::DENIED)) => Err(Rejected),
+        Ok((_, device::UNANSWERED)) => Err(Unanswered),
         Ok((_, device::LOCKED)) => Err(Device("the device is locked: enter its PIN".into())),
         Ok((_, device::NOT_STARTED)) => Err(Device(
             "this key was not started on the device: start it as new or from a floor, or import its record".into(),
@@ -239,6 +243,32 @@ fn exit_version(config: &Config, root: &[u8; 32]) -> Res<[u8; 4]> {
              on this network, give it with --capella-fork-version"
             .into())
     })
+}
+
+/// The network a deposit is for, by its genesis fork version: the genesis_validators_root the
+/// device checks against the network it is enabled for. The deposit's domain uses only the
+/// version. Mainnet, Hoodi and Sepolia are known; another network is the one given with
+/// --genesis-fork-version and --genesis-validators-root.
+fn deposit_network(config: &Config, version: [u8; 4]) -> Res<[u8; 32]> {
+    const GENESIS: [(&str, [u8; 4]); 3] = [
+        (CAPELLA[0].0, [0x00, 0x00, 0x00, 0x00]),
+        (CAPELLA[1].0, [0x10, 0x00, 0x09, 0x10]),
+        (CAPELLA[2].0, [0x90, 0x00, 0x00, 0x69]),
+    ];
+    if let Some((_, root)) = config.genesis.filter(|(given, _)| *given == version) {
+        return Ok(root);
+    }
+    match GENESIS.iter().find(|(_, genesis)| *genesis == version) {
+        Some((root, _)) => Ok(hex::decode(root)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")),
+        None => bad(format!(
+            "a deposit under genesis fork version 0x{}: on this network, give \
+             --genesis-fork-version and --genesis-validators-root",
+            hex::encode(version)
+        )),
+    }
 }
 
 /// How the device lays out and hashes an aggregate: 0 before Electra, 1 from Electra, 3 from
@@ -415,6 +445,24 @@ fn sign(
             duty.extend(le(&m["validator_index"], "validator_index")?);
             ask(device, device::EXIT, &duty)
         }
+        // A deposit, shown on the device and approved there: its withdrawal credentials decide who
+        // can withdraw the validator's balance. The device puts its own key in the message.
+        "DEPOSIT" => {
+            let m = &r["deposit"];
+            if bytes(&m["pubkey"], "pubkey")? != public_key {
+                return bad("pubkey: not the key that is asked to sign");
+            }
+            let version = sized::<4>(&m["genesis_fork_version"], "genesis_fork_version")?;
+            let mut duty = key.to_be_bytes().to_vec();
+            duty.extend(version);
+            duty.extend(deposit_network(config, version)?);
+            duty.extend(sized::<32>(
+                &m["withdrawal_credentials"],
+                "withdrawal_credentials",
+            )?);
+            duty.extend(le(&m["amount"], "amount")?);
+            ask(device, device::DEPOSIT, &duty)
+        }
         "VALIDATOR_REGISTRATION" => {
             let Some((version, root)) = config.genesis else {
                 return bad(
@@ -486,55 +534,104 @@ fn sign(
     }
 }
 
-fn text(status: u16, body: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_string(body).with_status_code(status)
+/// A signing request's body: its JSON, and its text as it came.
+fn read(body: &[u8]) -> Res<(Value, &str)> {
+    let text = std::str::from_utf8(body).map_err(|_| Bad("a body that is not UTF-8".into()))?;
+    let parsed = serde_json::from_str(text).map_err(|e| Bad(format!("not JSON: {e}")))?;
+    Ok((parsed, text))
 }
 
-fn json_type() -> Header {
-    Header::from_bytes("Content-Type", "application/json").expect("a valid header")
+/// The key a signing request is for, from the end of its path.
+fn wanted_key(id: &str) -> Res<Vec<u8>> {
+    hex::decode(id.trim_start_matches("0x")).map_err(|_| UnknownKey)
 }
 
-/// Reads a signing request for the key `id` and answers with what `signer` gives: it gets the
-/// request, the key and the request's text.
-fn answer(
-    request: &mut Request,
-    id: &str,
-    signer: impl FnOnce(&Value, &[u8], &str) -> Res<Vec<u8>>,
-) -> Response<std::io::Cursor<Vec<u8>>> {
-    let wants_json = request
-        .headers()
-        .iter()
-        .any(|h| h.field.equiv("Accept") && h.value.as_str().contains("json"));
-    let mut body = String::new();
-    let outcome = request
-        .as_reader()
-        .take(BODY_LIMIT + 1)
-        .read_to_string(&mut body)
-        .map_err(|_| Bad("unreadable body".into()))
-        .and_then(|read| {
-            if read as u64 > BODY_LIMIT {
-                return bad(format!("a body of more than {} MiB", BODY_LIMIT >> 20));
-            }
-            Ok(())
-        })
-        .and_then(|_| {
-            serde_json::from_str::<Value>(&body).map_err(|e| Bad(format!("not JSON: {e}")))
-        })
-        .and_then(|parsed| {
-            let wanted = hex::decode(id.trim_start_matches("0x")).map_err(|_| UnknownKey)?;
-            signer(&parsed, &wanted, &body)
-        });
-    match outcome {
-        Ok(signature) if wants_json => {
+/// Answers a signing request: the signature, as JSON if the client asked for it, or why not.
+fn reply(request: http::Request, outcome: Res<Vec<u8>>) {
+    let (status, json, body) = match outcome {
+        Ok(signature) if request.wants_json => {
             let body = json!({ "signature": format!("0x{}", hex::encode(signature)) });
-            text(200, body.to_string()).with_header(json_type())
+            (200, true, body.to_string())
         }
-        Ok(signature) => text(200, format!("0x{}", hex::encode(signature))),
-        Err(Bad(why)) => text(400, why),
-        Err(UnknownKey) => text(404, "unknown public key"),
-        Err(Slashable) => text(412, "refused by the device's slashing record"),
-        Err(Rejected) => text(403, "rejected on the device"),
-        Err(Device(why)) => text(500, why),
+        Ok(signature) => (200, false, format!("0x{}", hex::encode(signature))),
+        Err(Bad(why)) => (400, false, why),
+        Err(UnknownKey) => (404, false, "unknown public key".into()),
+        Err(Slashable) => (412, false, "refused by the device's slashing record".into()),
+        Err(Rejected) => (403, false, "rejected on the device".into()),
+        Err(Unanswered) => (
+            403,
+            false,
+            "not answered on the device within a minute".into(),
+        ),
+        Err(Device(why)) => (500, false, why),
+    };
+    request.respond(status, json, body);
+}
+
+/// The order in which waiting requests go to the device, lowest first, and in the order they came
+/// within a rank. A proposal comes first: it is worth more than anything else a validator signs,
+/// and its RANDAO reveal, block and payload envelope are asked one after the other, never
+/// together. Then what is due early in the slot, the votes, before what is due later, the
+/// aggregates and the payload timeliness votes, and what is due later still, the selection proofs
+/// computed ahead. An exit or a deposit comes last: each waits for a press and holds up all the
+/// rest.
+fn rank(kind: &str) -> u8 {
+    match kind {
+        "RANDAO_REVEAL" | "BLOCK" | "BLOCK_V2" | "EXECUTION_PAYLOAD_ENVELOPE" => 0,
+        "ATTESTATION" | "SYNC_COMMITTEE_MESSAGE" => 1,
+        "AGGREGATE_AND_PROOF"
+        | "AGGREGATE_AND_PROOF_V2"
+        | "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF"
+        | "PAYLOAD_ATTESTATION_MESSAGE" => 2,
+        "AGGREGATION_SLOT" | "SYNC_COMMITTEE_SELECTION_PROOF" => 3,
+        "VALIDATOR_REGISTRATION" | "PROPOSER_PREFERENCES" => 4,
+        "VOLUNTARY_EXIT" | "DEPOSIT" => 6,
+        _ => 5,
+    }
+}
+
+/// A signing request waiting for the device.
+struct Waiting {
+    rank: u8,
+    /// Its place in the order the requests came.
+    number: u64,
+    kind: String,
+    /// The device's number for the key, or for the share.
+    slot: u32,
+    key: Vec<u8>,
+    parsed: Value,
+    request: http::Request,
+}
+
+/// The requests waiting for the device, and a signal for each one added.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Vec<Waiting>>,
+    added: Condvar,
+}
+
+impl Queue {
+    fn add(&self, waiting: Waiting) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(waiting);
+        self.added.notify_one();
+    }
+
+    /// The request to serve next, once there is one.
+    fn next(&self) -> Waiting {
+        let mut list = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        while list.is_empty() {
+            list = self
+                .added
+                .wait(list)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let first = (0..list.len())
+            .min_by_key(|&at| (list[at].rank, list[at].number))
+            .expect("a request");
+        list.remove(first)
     }
 }
 
@@ -545,7 +642,8 @@ fn holders(config: &Config) -> Vec<Holder> {
     let mut out = Vec::new();
     for address in &config.combine {
         let url = format!("{address}/api/v1/shares");
-        let Ok((200, body)) = combine::http("GET", &url, "", Duration::from_secs(10)) else {
+        let Ok((200, body)) = combine::http("GET", &url, "", Duration::from_secs(10), &|| false)
+        else {
             continue;
         };
         let Ok(Value::Array(list)) = serde_json::from_str::<Value>(&body) else {
@@ -563,12 +661,15 @@ fn holders(config: &Config) -> Vec<Holder> {
 }
 
 /// Asks every signer that holds a share of the key, and combines enough partial signatures.
+/// `left` tells whether the validator client has stopped waiting: the requests to the signers are
+/// then dropped, and each signer leaves out the request if its device has not signed it yet.
 fn combined(
     config: &Config,
     known: &[Holder],
     parsed: &Value,
     wanted: &[u8],
     body: &str,
+    left: &(dyn Fn() -> bool + Sync),
 ) -> Res<Vec<u8>> {
     let key: [u8; 48] = wanted.try_into().map_err(|_| UnknownKey)?;
     let asked: Vec<&Holder> = known.iter().filter(|(k, _, _)| k == wanted).collect();
@@ -582,7 +683,7 @@ fn combined(
             .iter()
             .map(|(_, address, share)| {
                 let url = format!("{address}/partial/v1/eth2/sign/{id}?share={share}");
-                scope.spawn(move || combine::http("POST", &url, body, WAIT))
+                scope.spawn(move || combine::http("POST", &url, body, WAIT, left))
             })
             .collect();
         waiting
@@ -656,50 +757,145 @@ fn combined(
 
 /// No device here: the validator client talks to this daemon, which asks the signers.
 fn serve_combined(config: &Config) -> Result<(), String> {
-    let server =
-        Server::http(&config.listen).map_err(|e| format!("listening on {}: {e}", config.listen))?;
-    let mut known = holders(config);
+    let requests = http::listen(&config.listen, BODY_LIMIT)
+        .map_err(|e| format!("listening on {}: {e}", config.listen))?;
+    let known = Mutex::new(holders(config));
     eprintln!(
         "{} signers, {} shares seen, {} needed, listening on {}",
         config.combine.len(),
-        known.len(),
+        known.lock().unwrap_or_else(PoisonError::into_inner).len(),
         config.threshold,
         config.listen
     );
-    for mut request in server.incoming_requests() {
-        let url = request.url().to_owned();
-        let response = if request.method() == &Method::Get && url == "/upcheck" {
-            text(200, "OK")
-        } else if request.method() == &Method::Get && url == "/api/v1/eth2/publicKeys" {
-            known = holders(config);
-            // A key is offered once enough signers hold a share of it.
-            let mut keys: Vec<&Vec<u8>> = known.iter().map(|(key, _, _)| key).collect();
-            keys.sort();
-            keys.dedup();
-            let list: Vec<String> = keys
-                .into_iter()
-                .filter(|key| {
-                    known.iter().filter(|(k, _, _)| k == *key).count() >= config.threshold
-                })
-                .map(|key| format!("0x{}", hex::encode(key)))
-                .collect();
-            text(200, json!(list).to_string()).with_header(json_type())
-        } else if let (Method::Post, Some(id)) =
-            (request.method(), url.strip_prefix("/api/v1/eth2/sign/"))
-        {
-            let id = id.to_owned();
-            answer(&mut request, &id, |parsed, wanted, body| {
-                if !known.iter().any(|(key, _, _)| key == wanted) {
-                    known = holders(config);
-                }
-                combined(config, &known, parsed, wanted, body)
-            })
-        } else {
-            text(404, "not found")
-        };
-        let _ = request.respond(response);
-    }
+    let known = &known;
+    std::thread::scope(|scope| {
+        for request in requests {
+            let get = request.method == "GET";
+            if get && request.path == "/upcheck" {
+                request.respond(200, false, "OK");
+            } else if get && request.path == "/api/v1/eth2/publicKeys" {
+                // The signers are asked again, apart from the other requests: one that is down
+                // holds up only this answer.
+                scope.spawn(move || {
+                    let fresh = holders(config);
+                    // A key is offered once enough signers hold a share of it.
+                    let mut keys: Vec<&Vec<u8>> = fresh.iter().map(|(key, _, _)| key).collect();
+                    keys.sort();
+                    keys.dedup();
+                    let list: Vec<String> = keys
+                        .into_iter()
+                        .filter(|key| {
+                            fresh.iter().filter(|(k, _, _)| k == *key).count() >= config.threshold
+                        })
+                        .map(|key| format!("0x{}", hex::encode(key)))
+                        .collect();
+                    request.respond(200, true, json!(list).to_string());
+                    *known.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
+                });
+            } else if request.method == "POST" && request.path.starts_with("/api/v1/eth2/sign/") {
+                // Each request on its own: every signer's daemon keeps its own order, and a
+                // request whose client leaves is dropped there too.
+                scope.spawn(move || {
+                    let id = &request.path["/api/v1/eth2/sign/".len()..];
+                    let outcome = read(&request.body).and_then(|(parsed, body)| {
+                        let wanted = wanted_key(id)?;
+                        let mut list = known.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        if !list.iter().any(|(key, _, _)| *key == wanted) {
+                            list = holders(config);
+                            *known.lock().unwrap_or_else(PoisonError::into_inner) = list.clone();
+                        }
+                        combined(config, &list, &parsed, &wanted, body, &|| request.gone())
+                    });
+                    if request.gone() {
+                        eprintln!(
+                            "{}: its client left after {} ms",
+                            request.path,
+                            request.arrived.elapsed().as_millis()
+                        );
+                    }
+                    reply(request, outcome);
+                });
+            } else {
+                request.respond(404, false, "not found");
+            }
+        }
+    });
     Ok(())
+}
+
+/// Answers at once what the device is not needed for, and queues the signing requests for it.
+fn receive(
+    requests: mpsc::Receiver<http::Request>,
+    keys: &[Vec<u8>],
+    shares: &[(u32, u8, Vec<u8>)],
+    queue: &Queue,
+) {
+    let mut number = 0;
+    for request in requests {
+        let (path, query) = match request.path.split_once('?') {
+            Some((path, query)) => (path.to_owned(), query.to_owned()),
+            None => (request.path.clone(), String::new()),
+        };
+        let get = request.method == "GET";
+        if get && path == "/upcheck" {
+            request.respond(200, false, "OK");
+        } else if get && path == "/api/v1/eth2/publicKeys" {
+            // Only the keys this device signs for alone. A share gives a partial signature,
+            // which no validator client can use: it has its own route below.
+            let list: Vec<String> = keys
+                .iter()
+                .map(|k| format!("0x{}", hex::encode(k)))
+                .collect();
+            request.respond(200, true, json!(list).to_string());
+        } else if get && path == "/api/v1/shares" {
+            let list: Vec<Value> = shares
+                .iter()
+                .map(|(_, share, key)| json!({ "pubkey": format!("0x{}", hex::encode(key)), "share": share }))
+                .collect();
+            request.respond(200, true, json!(list).to_string());
+        } else if request.method != "POST" {
+            request.respond(404, false, "not found");
+        } else {
+            // The request, its key and the device's number for that key or for the share.
+            let found = if let Some(id) = path.strip_prefix("/api/v1/eth2/sign/") {
+                read(&request.body).and_then(|(parsed, _)| {
+                    let wanted = wanted_key(id)?;
+                    let key = keys.iter().position(|k| *k == wanted).ok_or(UnknownKey)?;
+                    Ok((parsed, wanted, key as u32))
+                })
+            } else if let Some(id) = path.strip_prefix("/partial/v1/eth2/sign/") {
+                let share: Option<u8> = query.strip_prefix("share=").and_then(|n| n.parse().ok());
+                read(&request.body).and_then(|(parsed, _)| {
+                    let wanted = wanted_key(id)?;
+                    let (slot, _, _) = shares
+                        .iter()
+                        .find(|(_, n, key)| *key == wanted && share.is_none_or(|s| s == *n))
+                        .ok_or(UnknownKey)?;
+                    Ok((parsed, wanted, *slot))
+                })
+            } else {
+                request.respond(404, false, "not found");
+                continue;
+            };
+            match found {
+                Ok((parsed, key, slot)) => {
+                    number += 1;
+                    let kind = parsed["type"].as_str().unwrap_or("").to_owned();
+                    let rank = rank(&kind);
+                    queue.add(Waiting {
+                        rank,
+                        number,
+                        kind,
+                        slot,
+                        key,
+                        parsed,
+                        request,
+                    });
+                }
+                Err(why) => reply(request, Err(why)),
+            }
+        }
+    }
 }
 
 fn serve(config: &Config) -> Result<(), String> {
@@ -726,59 +922,34 @@ fn serve(config: &Config) -> Result<(), String> {
             }
         }
     }
-    let server =
-        Server::http(&config.listen).map_err(|e| format!("listening on {}: {e}", config.listen))?;
+    let requests = http::listen(&config.listen, BODY_LIMIT)
+        .map_err(|e| format!("listening on {}: {e}", config.listen))?;
     eprintln!(
         "{} keys, {} shares, listening on {}",
         keys.len(),
         shares.len(),
         config.listen
     );
-
-    for mut request in server.incoming_requests() {
-        let url = request.url().to_owned();
-        let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
-        let response = if request.method() == &Method::Get && path == "/upcheck" {
-            text(200, "OK")
-        } else if request.method() == &Method::Get && path == "/api/v1/eth2/publicKeys" {
-            // Only the keys this device signs for alone. A share gives a partial signature,
-            // which no validator client can use: it has its own route below.
-            let list: Vec<String> = keys
-                .iter()
-                .map(|k| format!("0x{}", hex::encode(k)))
-                .collect();
-            text(200, json!(list).to_string()).with_header(json_type())
-        } else if request.method() == &Method::Get && path == "/api/v1/shares" {
-            let list: Vec<Value> = shares
-                .iter()
-                .map(|(_, share, key)| json!({ "pubkey": format!("0x{}", hex::encode(key)), "share": share }))
-                .collect();
-            text(200, json!(list).to_string()).with_header(json_type())
-        } else if let (Method::Post, Some(id)) =
-            (request.method(), path.strip_prefix("/api/v1/eth2/sign/"))
-        {
-            answer(&mut request, id, |parsed, wanted, _| {
-                let key = keys.iter().position(|k| *k == wanted).ok_or(UnknownKey)?;
-                sign(&mut device, config, key as u32, wanted, parsed)
-            })
-        } else if let (Method::Post, Some(id)) = (
-            request.method(),
-            path.strip_prefix("/partial/v1/eth2/sign/"),
-        ) {
-            let share: Option<u8> = query.strip_prefix("share=").and_then(|n| n.parse().ok());
-            answer(&mut request, id, |parsed, wanted, _| {
-                let (slot, _, _) = shares
-                    .iter()
-                    .find(|(_, number, key)| key == wanted && share.is_none_or(|s| s == *number))
-                    .ok_or(UnknownKey)?;
-                sign(&mut device, config, *slot, wanted, parsed)
-            })
-        } else {
-            text(404, "not found")
-        };
-        let _ = request.respond(response);
+    let queue = Arc::new(Queue::default());
+    let incoming = queue.clone();
+    std::thread::spawn(move || receive(requests, &keys, &shares, &incoming));
+    // The device signs one request at a time, the first in the order of `rank` of those waiting.
+    loop {
+        let next = queue.next();
+        if next.request.gone() {
+            // Nobody waits for it: signed, a vote would stay in the device's record, and the same
+            // vote asked again by the client would be refused.
+            eprintln!(
+                "{} for 0x{}: not signed, its client left after {} ms",
+                next.kind,
+                hex::encode(&next.key[..4]),
+                next.request.arrived.elapsed().as_millis()
+            );
+            continue;
+        }
+        let outcome = sign(&mut device, config, next.slot, &next.key, &next.parsed);
+        reply(next.request, outcome);
     }
-    Ok(())
 }
 
 fn arguments() -> Result<Config, String> {
@@ -945,6 +1116,80 @@ mod tests {
         assert_eq!(on_hoodi_at_fulu(Some("DENEB"), &before).ok(), Some(0));
     }
 
+    fn waiting(kind: &str, number: u64) -> Waiting {
+        Waiting {
+            rank: rank(kind),
+            number,
+            kind: kind.into(),
+            slot: number as u32,
+            key: vec![0; 48],
+            parsed: Value::Null,
+            request: http::Request::made_up(),
+        }
+    }
+
+    #[test]
+    fn a_proposal_goes_first_then_the_votes_and_an_exit_last() {
+        let queue = Queue::default();
+        let kinds = [
+            "VOLUNTARY_EXIT",
+            "AGGREGATION_SLOT",
+            "ATTESTATION",
+            "AGGREGATE_AND_PROOF_V2",
+            "BLOCK_V2",
+            "ATTESTATION",
+            "VALIDATOR_REGISTRATION",
+            "SYNC_COMMITTEE_MESSAGE",
+            "PAYLOAD_ATTESTATION_MESSAGE",
+            "EXECUTION_PAYLOAD_ENVELOPE",
+        ];
+        for (number, kind) in kinds.iter().enumerate() {
+            queue.add(waiting(kind, number as u64));
+        }
+        let order: Vec<&str> = (0..kinds.len())
+            .map(|_| kinds[queue.next().slot as usize])
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "BLOCK_V2",
+                "EXECUTION_PAYLOAD_ENVELOPE",
+                "ATTESTATION",
+                "ATTESTATION",
+                "SYNC_COMMITTEE_MESSAGE",
+                "AGGREGATE_AND_PROOF_V2",
+                "PAYLOAD_ATTESTATION_MESSAGE",
+                "AGGREGATION_SLOT",
+                "VALIDATOR_REGISTRATION",
+                "VOLUNTARY_EXIT",
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_of_one_rank_go_in_the_order_they_came() {
+        let queue = Queue::default();
+        for number in [5, 2, 9, 1] {
+            queue.add(waiting("ATTESTATION", number));
+        }
+        let order: Vec<u32> = (0..4).map(|_| queue.next().slot).collect();
+        assert_eq!(order, [1, 2, 5, 9]);
+    }
+
+    #[test]
+    fn the_device_waits_until_a_request_comes() {
+        let queue = Arc::new(Queue::default());
+        let later = queue.clone();
+        let adding = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            later.add(waiting("RANDAO_REVEAL", 7));
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(queue.next().slot, 7);
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        adding.join().unwrap();
+    }
+
     #[test]
     fn a_fork_is_known_by_its_name_in_capitals_or_in_small_letters() {
         let electra = electra_shape();
@@ -1013,5 +1258,40 @@ mod tests {
             exit_version(&config(Some([1, 2, 3, 4])), &[7; 32]).ok(),
             Some([1, 2, 3, 4])
         );
+    }
+
+    #[test]
+    fn a_deposit_s_network_is_known_by_its_genesis_fork_version() {
+        let plain = config(None);
+        for (network, version) in [
+            (CAPELLA[0].0, [0x00, 0x00, 0x00, 0x00]),
+            (CAPELLA[1].0, [0x10, 0x00, 0x09, 0x10]),
+            (CAPELLA[2].0, [0x90, 0x00, 0x00, 0x69]),
+        ] {
+            assert_eq!(deposit_network(&plain, version).ok(), Some(root(network)));
+        }
+        // Capella's version is not a genesis version.
+        assert!(matches!(
+            deposit_network(&plain, [0x40, 0x00, 0x09, 0x10]),
+            Err(Bad(_))
+        ));
+        // Another network is the one given, whose version wins over a known one.
+        let devnet = Config {
+            genesis: Some(([0x10, 0x00, 0x0d, 0x1d], [7; 32])),
+            ..config(None)
+        };
+        assert_eq!(
+            deposit_network(&devnet, [0x10, 0x00, 0x0d, 0x1d]).ok(),
+            Some([7; 32])
+        );
+        assert!(matches!(
+            deposit_network(&devnet, [0x10, 0x00, 0x0d, 0x1e]),
+            Err(Bad(_))
+        ));
+        let shadow = Config {
+            genesis: Some(([0, 0, 0, 0], [8; 32])),
+            ..config(None)
+        };
+        assert_eq!(deposit_network(&shadow, [0, 0, 0, 0]).ok(), Some([8; 32]));
     }
 }

@@ -7,9 +7,10 @@
  *   one: a write cut by a power loss leaves the latest copy readable, and the signature was not
  *   made yet. A key with no copy left to read signs no vote and no block.
  * - Automatic signing has to be enabled on the device, for one network that it shows.
- * - A voluntary exit needs a press each time. A builder registration, and since Gloas a proposer's
- *   preferences, are signed only for the fee recipient and gas limit that were approved on the
- *   device. A payload envelope is signed only for a payload the validator built itself.
+ * - A voluntary exit needs a press each time, and so does a deposit, whose withdrawal credentials
+ *   the screen shows. A builder registration, and since Gloas a proposer's preferences, are signed
+ *   only for the fee recipient and gas limit that were approved on the device. A payload envelope
+ *   is signed only for a payload the validator built itself.
  * - Every other duty gets its own domain here, so none of them can come out as a block or a vote.
  * - A key share can be imported, encrypted to a key made in the device. The device shows what it
  *   imports and from which point it will sign, and asks. A slot then signs every duty like a key.
@@ -116,7 +117,7 @@ const nv_t N_nv_real __attribute__((aligned(FLASH_PAGE)));
 #define N_nv (*(volatile nv_t *) PIC(&N_nv_real))
 
 static uint8_t g_pending_root[32];
-static uint8_t g_pending_data[DUTY_HEADER + 16];
+static uint8_t g_pending_data[DUTY_HEADER + DEPOSIT_SIZE];
 static bool g_pending = false;
 
 /* An aggregate or a sync committee contribution, received in several commands. */
@@ -142,20 +143,35 @@ static stream_t g_stream;
 typedef struct {
     char name[8];
     uint8_t genesis_root[32];
+    uint8_t genesis_version[4];
 } network_t;
 
-/* genesis_validators_root of the networks shown by name. Any other one is shown in full. */
+/* genesis_validators_root of the networks shown by name, and their genesis fork version, under
+ * which a deposit is signed. Any other network is shown in full. */
 static const network_t NETWORKS[] = {
     {"Mainnet",
      {0x4b, 0x36, 0x3d, 0xb9, 0x4e, 0x28, 0x61, 0x20, 0xd7, 0x6e, 0xb9, 0x05, 0x34, 0x0f, 0xdd, 0x4e,
-      0x54, 0xbf, 0xe9, 0xf0, 0x6b, 0xf3, 0x3f, 0xf6, 0xcf, 0x5a, 0xd2, 0x7f, 0x51, 0x1b, 0xfe, 0x95}},
+      0x54, 0xbf, 0xe9, 0xf0, 0x6b, 0xf3, 0x3f, 0xf6, 0xcf, 0x5a, 0xd2, 0x7f, 0x51, 0x1b, 0xfe, 0x95},
+     {0x00, 0x00, 0x00, 0x00}},
     {"Hoodi",
      {0x21, 0x2f, 0x13, 0xfc, 0x4d, 0xf0, 0x78, 0xb6, 0xcb, 0x7d, 0xb2, 0x28, 0xf1, 0xc8, 0x30, 0x75,
-      0x66, 0xdc, 0xec, 0xf9, 0x00, 0x86, 0x74, 0x01, 0xa9, 0x20, 0x23, 0xd7, 0xba, 0x99, 0xcb, 0x5f}},
+      0x66, 0xdc, 0xec, 0xf9, 0x00, 0x86, 0x74, 0x01, 0xa9, 0x20, 0x23, 0xd7, 0xba, 0x99, 0xcb, 0x5f},
+     {0x10, 0x00, 0x09, 0x10}},
     {"Sepolia",
      {0xd8, 0xea, 0x17, 0x1f, 0x3c, 0x94, 0xae, 0xa2, 0x1e, 0xbc, 0x42, 0xa1, 0xed, 0x61, 0x05, 0x2a,
-      0xcf, 0x3f, 0x92, 0x09, 0xc0, 0x0e, 0x4e, 0xfb, 0xaa, 0xdd, 0xac, 0x09, 0xed, 0x9b, 0x80, 0x78}},
+      0xcf, 0x3f, 0x92, 0x09, 0xc0, 0x0e, 0x4e, 0xfb, 0xaa, 0xdd, 0xac, 0x09, 0xed, 0x9b, 0x80, 0x78},
+     {0x90, 0x00, 0x00, 0x69}},
 };
+
+/* The network of that genesis_validators_root among those shown by name, or NULL. */
+static const network_t *known_network(const uint8_t *genesis_root) {
+    for (size_t i = 0; i < ARRAYLEN(NETWORKS); i++) {
+        if (memcmp(NETWORKS[i].genesis_root, genesis_root, 32) == 0) {
+            return &NETWORKS[i];
+        }
+    }
+    return NULL;
+}
 
 static uint64_t le64(const uint8_t *p) {
     uint64_t v = 0;
@@ -441,10 +457,9 @@ int handler_enable(const uint8_t genesis_root[32]) {
     strlcpy(g_confirm_title[0], "Network", sizeof(g_confirm_title[0]));
     memcpy(g_confirm_text[0], "0x", 2);
     format_hex(g_pending_root, 32, g_confirm_text[0] + 2, sizeof(g_confirm_text[0]) - 2);
-    for (size_t i = 0; i < ARRAYLEN(NETWORKS); i++) {
-        if (memcmp(NETWORKS[i].genesis_root, g_pending_root, 32) == 0) {
-            strlcpy(g_confirm_text[0], NETWORKS[i].name, sizeof(g_confirm_text[0]));
-        }
+    const network_t *known = known_network(g_pending_root);
+    if (known != NULL) {
+        strlcpy(g_confirm_text[0], known->name, sizeof(g_confirm_text[0]));
     }
     g_pending = true;
     ui_confirm(1, enable_choice);
@@ -457,7 +472,7 @@ static void enable_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     uint8_t flag = 0;
@@ -719,7 +734,7 @@ static void exit_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     leaf_u64(a, d + DUTY_HEADER);
@@ -739,7 +754,7 @@ int handler_sign_exit(const uint8_t *d) {
     if (g_pending) {
         return io_send_sw(SW_BUSY);
     }
-    memcpy(g_pending_data, d, sizeof(g_pending_data));
+    memcpy(g_pending_data, d, DUTY_HEADER + 16);
     screen_action("Exit", "validator");
     strlcpy(g_confirm_title[0], "Validator", sizeof(g_confirm_title[0]));
     format_u64(g_confirm_text[0], sizeof(g_confirm_text[0]), le64(d + DUTY_HEADER + 8));
@@ -756,7 +771,7 @@ static void fee_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     uint8_t flag = 0;
@@ -825,6 +840,132 @@ int handler_sign_registration(const uint8_t *d) {
     signing_root4(object, builder, d + 4, zero, root);
     return sign_root(key, NULL, root);
 }
+
+/* An amount in Gwei, written in ether: "32 ETH", "1.5 ETH". */
+static void format_ether(char *out, size_t size, uint64_t gwei) {
+    char fraction[10];
+    format_u64(out, size, gwei / 1000000000);
+    uint64_t rest = gwei % 1000000000;
+    if (rest != 0) {
+        for (int i = 8; i >= 0; i--) {
+            fraction[i] = (char) ('0' + rest % 10);
+            rest /= 10;
+        }
+        int end = 9;
+        while (fraction[end - 1] == '0') {
+            end--;
+        }
+        fraction[end] = '\0';
+        strlcat(out, ".", size);
+        strlcat(out, fraction, size);
+    }
+    strlcat(out, " ETH", size);
+}
+
+/* The signing root of a DepositMessage: the public key (two chunks), the withdrawal credentials
+ * and the amount, under the genesis fork version and a zero genesis_validators_root. */
+static void deposit_root(const uint8_t pk[48],
+                         const uint8_t credentials[32],
+                         const uint8_t amount[8],
+                         const uint8_t version[4],
+                         uint8_t root[32]) {
+    uint8_t leaf[4][32], object[32], zero[32] = {0};
+    memset(leaf, 0, sizeof(leaf));
+    memcpy(leaf[0], pk, 32);
+    memcpy(leaf[1], pk + 32, 16);
+    hash2(leaf[0], leaf[1], leaf[0]);
+    memcpy(leaf[1], credentials, 32);
+    leaf_u64(leaf[2], amount);
+    hash2(leaf[0], leaf[1], leaf[0]);
+    hash2(leaf[2], leaf[3], leaf[1]);
+    hash2(leaf[0], leaf[1], object);
+    signing_root(object, 0x03, version, zero, root);
+}
+
+static void deposit_choice(bool approved) {
+    uint8_t root[32], pk[48];
+    const uint8_t *d = g_pending_data;
+    if (!g_pending) {
+        return;
+    }
+    g_pending = false;
+    if (!approved) {
+        io_send_sw(ui_refusal());
+        return;
+    }
+    uint32_t key = U4BE(d, 0);
+    if (signing_pk(key, pk) != CX_OK) {
+        io_send_sw(SW_BAD_STATE);
+        return;
+    }
+    deposit_root(pk, d + DUTY_HEADER, d + DUTY_HEADER + 32, d + 4, root);
+    sign_root(key, NULL, root);
+}
+
+/*
+ * A deposit: header | withdrawal_credentials 32 | amount 8, in Gwei. The public key in the
+ * message is the device's own. The version in the header is the network's genesis fork version,
+ * and the domain uses a zero genesis_validators_root: a deposit is valid on its network whatever
+ * the fork. Asked on the device every time: the first deposit for a key sets the credentials,
+ * which decide who can withdraw the validator's balance. Credentials of a kind that has no
+ * withdrawal (a prefix above 0x02), or an address not preceded by 11 zero bytes, are refused.
+ */
+int handler_sign_deposit(const uint8_t *d) {
+    uint32_t key;
+    int sw = check_duty(d, &key);
+    if (sw != 0) {
+        return io_send_sw(sw);
+    }
+    if (g_pending) {
+        return io_send_sw(SW_BUSY);
+    }
+    const uint8_t *c = d + DUTY_HEADER;
+    static const uint8_t zeros[11] = {0};
+    if (c[0] > 0x02 || (c[0] != 0x00 && memcmp(c + 1, zeros, sizeof(zeros)) != 0)) {
+        return io_send_sw(SW_BAD_DUTY);
+    }
+    const network_t *known = known_network((const uint8_t *) N_nv.genesis_root);
+    if (known != NULL && memcmp(known->genesis_version, d + 4, 4) != 0) {
+        return io_send_sw(SW_BAD_DUTY);
+    }
+    memcpy(g_pending_data, d, DUTY_HEADER + DEPOSIT_SIZE);
+    screen_action("Deposit", "validator");
+    strlcpy(g_confirm_title[0], "Amount", sizeof(g_confirm_title[0]));
+    format_ether(g_confirm_text[0], sizeof(g_confirm_text[0]), le64(c + 32));
+    strlcpy(g_confirm_title[1], "Withdrawal", sizeof(g_confirm_title[1]));
+    memcpy(g_confirm_text[1], "0x", 2);
+    format_hex(c, 32, g_confirm_text[1] + 2, sizeof(g_confirm_text[1]) - 2);
+    strlcpy(g_confirm_title[2], "Network", sizeof(g_confirm_title[2]));
+    if (known != NULL) {
+        strlcpy(g_confirm_text[2], known->name, sizeof(g_confirm_text[2]));
+    } else {
+        /* Another network was shown in full when it was enabled; a deposit depends only on its
+         * genesis fork version. */
+        strlcpy(g_confirm_text[2], "genesis fork 0x", sizeof(g_confirm_text[2]));
+        format_hex(d + 4, 4, g_confirm_text[2] + 15, sizeof(g_confirm_text[2]) - 15);
+    }
+    g_pending = true;
+    ui_confirm(3, deposit_choice);
+    return 0;
+}
+
+#ifdef TEST_BUILD
+/*
+ * The API's example and the consensus-specs vectors are deposits of other keys, under credentials
+ * of any kind: the test build hashes the public key it is given and asks nothing.
+ * header | pubkey 48 | withdrawal_credentials 32 | amount 8
+ */
+int handler_test_sign_deposit(const uint8_t *d) {
+    uint32_t key;
+    uint8_t root[32];
+    int sw = check_duty(d, &key);
+    if (sw != 0) {
+        return io_send_sw(sw);
+    }
+    deposit_root(d + DUTY_HEADER, d + DUTY_HEADER + 48, d + DUTY_HEADER + 80, d + 4, root);
+    return sign_root(key, NULL, root);
+}
+#endif
 
 /*
  * Gloas: a vote of the payload timeliness committee, PayloadAttestationData. Nothing in it can be
@@ -978,7 +1119,7 @@ static void import_key_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     io_send_response_pointer(g_import_pub, sizeof(g_import_pub), SW_OK);
@@ -1050,7 +1191,7 @@ static void import_choice(bool approved) {
         nvm_write((void *) &N_nv.shares[slot].share.present, &flag, 1);
     }
     explicit_bzero(&g_import, sizeof(g_import));
-    io_send_sw(approved ? SW_OK : SW_DENY);
+    io_send_sw(approved ? SW_OK : ui_refusal());
 }
 
 /*
@@ -1267,7 +1408,7 @@ static void start_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     if (!record_unchanged()) {
@@ -1346,7 +1487,7 @@ static void export_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     if (!record_unchanged()) {
@@ -1412,7 +1553,7 @@ static void record_choice(bool approved) {
     }
     g_pending = false;
     if (!approved) {
-        io_send_sw(SW_DENY);
+        io_send_sw(ui_refusal());
         return;
     }
     if (!record_unchanged()) {
