@@ -6,10 +6,10 @@ A first version, for the prototype. It says what the design is meant to hold aga
 
 1. **The validator key.** It never leaves the secure element in any form.
 2. **The absence of a slashable signature.** For each key: no two blocks at one slot, no double vote, no surround vote.
-3. **Where the rewards go.** The fee recipient in a builder registration.
+3. **Where the rewards go.** The fee recipient in a builder registration and, since Gloas, in a proposer's preferences.
 4. **The validator's life.** A voluntary exit is not signed without a person.
 
-Liveness is not protected, and neither is the choice of what to vote for. An attacker on the host can always stop the validator from signing, or have it vote for a head of their choosing. Neither can be slashed.
+Liveness is not protected, and neither is what the validator votes for or what its blocks hold. An attacker on the host can always stop the validator from signing, have it vote for a head of their choosing, or have it propose a block of their making, one that pays them included. None of it can be slashed.
 
 ## The attacker
 
@@ -33,7 +33,7 @@ Does not have the device in hand, and does not know its PIN.
 | | The record lives in the device's flash. The host has no command to lower or erase it in a release build. | `--release` test |
 | | Every other duty is signed under a domain the device sets, different from the block and attestation domains. | API examples, per duty |
 | | The network is fixed by a choice made on the device's screen. A duty for another network is refused. | enabling tests |
-| Fee recipient | Set with a press, shown in full. A registration for another one is refused. The key in the registration is the device's own. | registration tests |
+| Fee recipient | Set with a press, shown in full. A registration for another one is refused, and so are a proposer's preferences. The key in the registration is the device's own. | registration tests, Gloas tests |
 | Exit | Asked on the screen every time, with the validator index and the epoch. | exit tests |
 | With 2-of-3 | Any two pairs of shares have one in common. Its record refuses the second, conflicting duty. Each share has its own record, and nothing is handed over between devices. | import tests, three devices behind the combiner with a takeover by another pair, and the replacement of a device with four |
 
@@ -107,11 +107,12 @@ What it does not cover:
 
 - **The fork version comes from the host.** A wrong one gives a signature that is valid on no real fork, so it cannot be used to slash. A version of another network with the same `genesis_validators_root` would be a problem; none exists to my knowledge. For an exit the daemon sends Capella's version, under which the chain checks every exit since Deneb ([EIP-7044](https://eips.ethereum.org/EIPS/eip-7044)), and not the one of the request: validator clients don't agree on what they put there. The device signs with what it is sent, so a daemon that lies gets an exit the chain refuses.
 - **The validator index of an exit is not checked against the key.** The device cannot know which index its key has. The person reads it on the screen.
-- **Sync committee messages sign a root the host gives**, under the sync committee domain. That is the duty itself: the message is a block root. It is not slashable.
+- **Sync committee messages sign a root the host gives**, under the sync committee domain. That is the duty itself: the message is a block root. It is not slashable. Neither is a payload timeliness vote of Gloas, whose block root and two booleans are the host's to choose too.
+- **What a block holds is the host's.** The device signs a block's header, over the root of a body the host builds, and since Gloas the envelope of its payload, over the roots of the payload and its requests, which the daemon computes. The fee recipient that a block pays is in there: a host can have the device propose a block that pays another address. It can't have it sign two blocks at one slot, and an envelope is not slashable. The device signs an envelope only as the builder of its own payload, so the key can't be used for another builder's.
 - **The device can't tell a share from any other number.** A share that does not belong to the key gives partial signatures that don't combine. The combiner finds it when the request carries its signing root; without it, the validator client is the one to reject the signature.
 - **A slot can be given to another key.** The first key's record goes with it, and importing that key again later starts from what the new import says. It takes two presses on the device.
 - **The combiner and the daemons speak plain HTTP.** They hold no secret and can't make a device sign a root of their choice, but anyone on that network can ask for signatures of valid duties. They belong on a private network.
-- **A daemon or a combiner that lies** can do what a compromised host does with a single device, and no more: stop the signing, or have the devices vote for a head of its choice. It can't get a key, a slashable pair, an exit without a press or another fee recipient.
+- **A daemon or a combiner that lies** can do what a compromised host does with a single device, and no more: stop the signing, have the devices vote for a head of its choice, or have them propose a block of its making. It can't get a key, a slashable pair, an exit without a press, or a registration or preferences for another fee recipient.
 - **Replacing a device is done by hand.** The steps are [above](#replacing-a-device), and the test suite runs them with four devices. No tool enforces their order yet, and the whole key is needed for the new split.
 - **An update empties the device.** A new version of the app starts from an empty flash, and so does the app after an OS update, which installs every app again ([Ledger's documentation](https://developers.ledger.com/docs/device-app/explanation/memory/persistent-storage): the storage is filled from the app's file when it is loaded). The record, the shares and the import key go with it. A device of a 2-of-3 set is then a replaced one, and the same steps apply, one device at a time, while the two others sign. A key derived on the device takes its record across with an export, [above](#updating-a-single-device); an older export given back after the update is the case the device can't see. Ledger's wallet can save an app's storage before an OS update and put it back. The record is not kept there: that copy is taken while the app still signs, so it comes back as a rollback.
 - **The device runs unlocked.** A locked Ledger answers no command: the SDK refuses them before the app sees them. So the device's automatic PIN lock has to be off while it signs, as for Tezos bakers. Whoever reaches the device can then press its buttons: approve an exit, a setting or an export the host asks for, or close the app. They can't read a key. The PIN protects a device that is switched off, not one that signs. Locking the device when the app is closed is not written.
