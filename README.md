@@ -309,6 +309,8 @@ python3 tests/device.py
 
 The SDK has to be the one of the device's OS: branch `API_LEVEL_27` of [ledger-secure-sdk](https://github.com/LedgerHQ/ledger-secure-sdk) for OS 1.7.0. `make load` hands the release build to `ledgerblue.loadApp`, with the arguments the [run on a device](#on-a-nano-s-plus) used, and the device asks before it takes an app that Ledger did not sign. `tests/device.py` needs the app open on the device.
 
+Built three times from one commit, from an archive in two folders of different names a minute apart and from a git clone, the release build came out the same byte for byte, with the SDK v27.4.1 and clang 18.1.3. `bin/app.elf` names the SDK's tag and commit, and `bin/app.sha256` holds the hash that `ledgerblue.loadApp` shows when it loads the app: that hash can be compared with anyone's build of the same commit, made with the same SDK commit and compiler. The CI's image is not pinned yet, so its compiler and SDK can change from one run to the next.
+
 The same run through the daemon, which then holds the device:
 
 ```sh
