@@ -1,0 +1,128 @@
+name: Release
+
+# A tag v* builds the app as tools/release.sh does, in the image ubuntu:24.04 with the compilers
+# of tools/release-deps.sh, and the daemon for Linux and Windows. Each file gets a signed
+# provenance (Sigstore, through GitHub's artifact attestations), which anyone can check with
+# `gh attestation verify FILE --repo KHADEVS/ledger-validator-signer`. The release is left as a
+# draft, with the files and their SHA-256, for a person to read and publish.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Compilers and tools at the versions tools/release.sh checks
+        run: sh tools/release-deps.sh
+      - name: Python packages, each checked against its hash
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --require-hashes -r tools/build-requirements.txt
+      - name: Release build
+        run: PATH=/tmp/venv/bin:$PATH sh tools/release.sh
+      - name: Name the files
+        run: |
+          mkdir out
+          cp bin/app.hex out/eth-validator-nanosp.hex
+          cp bin/app.elf out/eth-validator-nanosp.elf
+          cp bin/app.sha256 out/eth-validator-nanosp.loadapp-hash.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: app
+          path: out/
+
+  # A static binary, which runs whatever the C library of the machine.
+  daemon-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
+          cargo +1.100.1 build --manifest-path daemon/Cargo.toml --locked --release --target x86_64-unknown-linux-musl
+          mkdir out
+          cp daemon/target/x86_64-unknown-linux-musl/release/validator-signer-daemon out/validator-signer-daemon-linux-x86_64
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: daemon-linux
+          path: out/
+
+  daemon-windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --manifest-path daemon/Cargo.toml --locked --release
+          mkdir out
+          cp daemon/target/release/validator-signer-daemon.exe out/validator-signer-daemon-windows-x86_64.exe
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: daemon-windows
+          path: out/
+
+  release:
+    needs: [app, daemon-linux, daemon-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: files
+          merge-multiple: true
+      - name: The SHA-256 of each file
+        run: cd files && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: files/SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Built from this tag by \`.github/workflows/release.yml\`. Each file has a signed provenance:
+          \`gh attestation verify FILE --repo $GITHUB_REPOSITORY\`.
+
+          The app can be rebuilt byte for byte with \`sh tools/release.sh\` on Ubuntu 24.04, with the
+          packages of \`tools/release-deps.sh\` and \`tools/build-requirements.txt\`: \`bin/app.hex\` must
+          have the SHA-256 of \`eth-validator-nanosp.hex\` in SHA256SUMS. The README says how to load it
+          on a Nano S Plus with OS 1.7.0.
+          EOF
+          gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md

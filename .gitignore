@@ -7,3 +7,4 @@ src/glyphs.*
 tests/data/
 __pycache__/
 daemon/target/
+release-sdk/
