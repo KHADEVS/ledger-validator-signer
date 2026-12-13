@@ -1,7 +1,8 @@
 """Breaks the app on purpose, one fault at a time. Every fault must make the test suite fail.
 
 Environment: BUILD (default "make TEST_BUILD=1"), AFTER (a command run after each suite, for
-example to stop an emulator left behind), ONLY (a word: only the faults whose name holds it).
+example to stop an emulator left behind), ONLY (words separated by "|": only the faults whose name
+holds one of them).
 Run from the root of the repository.
 """
 import os
@@ -105,9 +106,18 @@ FAULTS = [
     ("derived key: a floor lowers the record of the install",
      "(m.has_block && m.block_slot > block_slot) ? m.block_slot : block_slot", "block_slot"),
     ("derived key: an empty floor is taken", "f[0] == 0 || ", ""),
+    ("derived key: a floor of another network is taken",
+     "if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, f + 25, 32) != 0) {", "if (0) {"),
+    ("deposit: signed without asking", "    g_pending = true;\n    ui_confirm(3, deposit_choice);",
+     "    g_pending = true;\n    deposit_choice(true);"),
+    ("deposit: credentials that allow no withdrawal are taken", "if (c[0] > 0x02 ||", "if (c[0] > 0x03 ||"),
+    ("deposit: another network's genesis fork version is taken",
+     "if (known != NULL && memcmp(known->genesis_version, d + 4, 4) != 0) {", "if (0) {"),
+    ("a question left on the screen waits for ever", "if (g_done != NULL && ++g_ticks >= WAIT_TICKS) {",
+     "if (0) {", "src/ui/confirm_bagl.c"),
 ]
 if os.environ.get("ONLY"):
-    FAULTS = [f for f in FAULTS if os.environ["ONLY"] in f[0]]
+    FAULTS = [f for f in FAULTS if any(word in f[0] for word in os.environ["ONLY"].split("|"))]
 
 
 def run(whole=False):
@@ -126,7 +136,7 @@ def run(whole=False):
     return True, out.count("\nFAIL") + out.startswith("FAIL"), "ALL PASSED" in out, code
 
 
-originals = {path: open(path).read() for path in (SOURCE, KEYS)}
+originals = {path: open(path).read() for path in {SOURCE, KEYS, *(f[3] for f in FAULTS if len(f) > 3)}}
 missed = []
 try:
     for name, old, new, *where in FAULTS:

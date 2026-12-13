@@ -20,6 +20,8 @@ With --release, checks instead that a release build has no test command.
   is the one before the write; a key with no copy of its record left signs no vote and no block;
 - a key derived on the device, across an update that empties the app: it signs nothing until a
   press starts it, the export of its record stops it, and only its own export starts it again;
+  through the daemon, that export is written as an EIP-3076 file, and a key starts from the floor
+  of such a file, refused when it is another network's;
 - the daemon: the same API examples over HTTP, with the device behind it; an exit is signed with
   Capella's fork version (EIP-7044), whatever fork the request carries; an aggregate that names no
   fork, as Lighthouse sends it, is hashed Gloas's way under Gloas's fork version, Electra's before;
@@ -154,6 +156,16 @@ class Emulator:
     def screen(self):
         raw = urllib.request.urlopen(f"{self.api}/events?currentscreenonly=true", timeout=10).read()
         return " / ".join(e["text"] for e in json.loads(raw)["events"])
+
+    def wait_screen(self, text, seconds=2):
+        """The screen once it shows text, or as it is after seconds: the app draws its next screen
+        just after it answers, a tenth of a second later in the emulator."""
+        end = time.monotonic() + seconds
+        while True:
+            shown = self.screen()
+            if text in shown or time.monotonic() > end:
+                return shown
+            time.sleep(0.1)
 
     def choose(self, choice):
         """Scrolls right until the choice is on screen, then presses both buttons."""
@@ -595,9 +607,10 @@ def test_unanswered(emu):
     sw = emu.answer()[1]
     waited = time.monotonic() - start
     emu.sock.settimeout(60)
+    shown_after = emu.wait_screen("is ready")
     check("an exit left a minute on the screen is answered no, as unanswered",
-          "Exit" in shown_first and sw == UNANSWERED and 59 <= waited <= 70 and "is ready" in emu.screen(),
-          f"{sw:04X} after {waited:.1f} s, first {shown_first!r}")
+          "Exit" in shown_first and sw == UNANSWERED and 59 <= waited <= 70 and "is ready" in shown_after,
+          f"{sw:04X} after {waited:.1f} s, first {shown_first!r}, then {shown_after!r}")
     check("and the device signs again", emu.send(RANDAO, header(0, capella, root) + le(5))[1] == 0x9000)
 
 
@@ -799,7 +812,7 @@ def seal_share(device_pub, slot, index, group, share, source=0, target=0, block=
 
 
 def test_import():
-    """An existing key, split in three shares, each imported encrypted into a slot."""
+    """An existing key, split in three shares, each imported encrypted into a device of its own."""
     emu = Emulator()
     root = secrets.token_bytes(32)
     assert emu.enable(root)[0] == 0x9000
@@ -862,19 +875,32 @@ def test_import():
     check("import: the user can reject", emu.answer()[1] == DENIED)
     check("import: nothing is stored after a reject", emu.send(ATTEST, vote(SLOT, root, 10, 11))[1] == BAD_KEY)
 
+    # One share of the key per device: B and C take the two others, each into a slot of its own
+    # number, so that the slots differ too.
+    holders = {1: (emu, device_pub)}
+    for index in (2, 3):
+        other = Emulator(number=index - 1)
+        assert other.enable(root)[0] == 0x9000
+        other.write(GET_IMPORT_KEY)
+        other.choose("Approve")
+        holders[index] = (other, other.answer()[0])
+    devices = {index: holder[0] for index, holder in holders.items()}
     for slot, index in ((0, 1), (1, 2), (2, 3)):
-        emu.write(IMPORT_SHARE, seal_share(device_pub, slot, index, group, shares[index], **before))
-        seen = emu.choose("Approve")
-        sw = emu.answer()[1]
+        holder, pub = holders[index]
+        holder.write(IMPORT_SHARE, seal_share(pub, slot, index, group, shares[index], **before))
+        seen = holder.choose("Approve")
+        sw = holder.answer()[1]
         key_text = shown(seen, "Group key").lower()
         ok = (sw == 0x9000 and plain(shown(seen, "Slot")) == f"{slot},share{index}"
               and key_text == f"0x{group[:6].hex()}..{group[-6:].hex()}"
               and plain(shown(seen, "Not before")) == "source5,target6,slot100")
         check(f"import: share {index} into slot {slot}, shown on the screen", ok, str(seen[1:-1]))
         check(f"import: slot {slot} gives the group key and its share number",
-              emu.send(PUBKEY, struct.pack(">I", SLOT + slot))[0] == group + bytes([index]))
+              holder.send(PUBKEY, struct.pack(">I", SLOT + slot))[0] == group + bytes([index]))
     check("import: the same share into another slot is refused",
           emu.send(IMPORT_SHARE, seal_share(device_pub, 3, 1, group, shares[1]))[1] == BAD_IMPORT)
+    check("import: another share of the same key, in another slot, is refused: the device would sign alone",
+          emu.send(IMPORT_SHARE, seal_share(device_pub, 3, 2, group, shares[2], **before))[1] == BAD_IMPORT)
 
     check("import: a vote at the starting point is refused", emu.send(ATTEST, vote(SLOT, root, 5, 6))[1] == SLASHABLE)
     check("import: a vote from before the starting point is refused",
@@ -886,28 +912,28 @@ def test_import():
     message = sha(data_root(body), domain(b"\1\0\0\0", b"\0\0\0\1", root))
     partial = {}
     for slot, index in ((0, 1), (1, 2), (2, 3)):
-        partial[index], sw = emu.send(ATTEST, header(SLOT + slot, b"\0\0\0\1", root) + body)
+        partial[index], sw = devices[index].send(ATTEST, header(SLOT + slot, b"\0\0\0\1", root) + body)
         assert sw == 0x9000, hex(sw)
     for pair in ((1, 2), (1, 3), (2, 3)):
-        check(f"import: slots of shares {pair} sign a vote for the group key",
+        check(f"import: devices of shares {pair} sign a vote for the group key",
               bls.Verify(group, message, combine(partial, pair)))
-    check("import: one slot alone does not", not bls.Verify(group, message, partial[1]))
-    check("import: each slot has its own record",
+    check("import: one device alone does not", not bls.Verify(group, message, partial[1]))
+    check("import: each device has its own record",
           emu.send(ATTEST, header(SLOT, b"\0\0\0\1", root) + body)[1] == SLASHABLE)
 
     # Another duty, to see that a slot signs everything a key signs: the block header.
     fields = [le(101), le(7), b"\5" * 32, b"\6" * 32, b"\7" * 32]
     block_root = sha(merkle([pad(f) for f in fields], 8), domain(b"\0\0\0\0", b"\0\0\0\1", root))
     for slot, index in ((0, 1), (2, 3)):
-        partial[index], sw = emu.send(BLOCK, header(SLOT + slot, b"\0\0\0\1", root) + b"".join(fields))
+        partial[index], sw = devices[index].send(BLOCK, header(SLOT + slot, b"\0\0\0\1", root) + b"".join(fields))
         assert sw == 0x9000, hex(sw)
-    check("import: two slots sign a block for the group key", bls.Verify(group, block_root, combine(partial, (1, 3))))
+    check("import: two devices sign a block for the group key", bls.Verify(group, block_root, combine(partial, (1, 3))))
     epoch = le(9)
     randao = sha(pad(epoch), domain(b"\2\0\0\0", b"\0\0\0\1", root))
     for slot, index in ((1, 2), (2, 3)):
-        partial[index], sw = emu.send(RANDAO, header(SLOT + slot, b"\0\0\0\1", root) + epoch)
+        partial[index], sw = devices[index].send(RANDAO, header(SLOT + slot, b"\0\0\0\1", root) + epoch)
         assert sw == 0x9000, hex(sw)
-    check("import: two slots sign a RANDAO reveal for the group key",
+    check("import: two devices sign a RANDAO reveal for the group key",
           bls.Verify(group, randao, combine(partial, (2, 3))))
 
     # The same share again, with an earlier starting point: the record does not go back.
@@ -917,20 +943,23 @@ def test_import():
           emu.answer()[1] == 0x9000 and plain(shown(seen, "Not before")) == "source5,target7,slot101", str(seen[1:-1]))
     check("import again: the record did not go back", emu.send(ATTEST, vote(SLOT, root, 5, 7))[1] == SLASHABLE)
 
-    # Replacing a device: the key is split again and every holder takes its new share. A share of
-    # the old split is then of no use, and a holder that stays keeps its record.
+    # Replacing a device: the key is split again and every holder takes its new share, in the slot
+    # of its old one. A share of the old split is then of no use, and a holder keeps its record.
     new_slope = secrets.randbelow(curve_order - 1) + 1
     new_shares = {i: (secret + new_slope * i) % curve_order for i in (1, 2, 3)}
+    check("new split: a new share is refused in another slot than the old one",
+          emu.send(IMPORT_SHARE, seal_share(device_pub, 3, 1, group, new_shares[1]))[1] == BAD_IMPORT)
     for slot, index in ((0, 1), (1, 2), (2, 3)):
-        emu.write(IMPORT_SHARE, seal_share(device_pub, slot, index, group, new_shares[index]))
-        emu.choose("Approve")
-        assert emu.answer()[1] == 0x9000
+        holder, pub = holders[index]
+        holder.write(IMPORT_SHARE, seal_share(pub, slot, index, group, new_shares[index]))
+        holder.choose("Approve")
+        assert holder.answer()[1] == 0x9000
     check("new split: the record did not go back", emu.send(ATTEST, vote(SLOT, root, 5, 7))[1] == SLASHABLE)
     body = attestation(96, 0, b"\2" * 32, 7, b"\3" * 32, 9, b"\4" * 32)
     message = sha(data_root(body), domain(b"\1\0\0\0", b"\0\0\0\1", root))
     fresh = {}
     for slot, index in ((0, 1), (1, 2), (2, 3)):
-        fresh[index], sw = emu.send(ATTEST, header(SLOT + slot, b"\0\0\0\1", root) + body)
+        fresh[index], sw = devices[index].send(ATTEST, header(SLOT + slot, b"\0\0\0\1", root) + body)
         assert sw == 0x9000, hex(sw)
     check("new split: the new shares sign for the same key",
           all(bls.Verify(group, message, combine(fresh, pair)) for pair in ((1, 2), (1, 3), (2, 3))))
@@ -938,8 +967,9 @@ def test_import():
     check("new split: a share of the old split does not combine with a new one",
           not bls.Verify(group, message, combine(left_out, (1, 3))))
 
-    emu.stop()
-    emu = Emulator(fresh=False)
+    for device in devices.values():
+        device.stop()
+    emu = Emulator(fresh=False, number=1)
     check("import: the share is kept after a restart",
           emu.send(PUBKEY, struct.pack(">I", SLOT + 1))[0] == group + bytes([2]))
     check("import: its record too", emu.send(ATTEST, vote(SLOT + 1, root, 7, 9))[1] == SLASHABLE)
@@ -1077,9 +1107,9 @@ def test_record():
         """What an approval showed: its first screen, then the key, the votes and the blocks."""
         return seen[0], shown(seen, "Key"), plain(shown(seen, "Votes")), plain(shown(seen, "Blocks"))
 
-    def floor(source=0, target=0, slot=0, flags=3, who=key):
-        """What a key is started from: the last vote and the last block it signed."""
-        return struct.pack(">I", who) + bytes([flags]) + le(source) + le(target) + le(slot)
+    def floor(source=0, target=0, slot=0, flags=3, who=key, network=root):
+        """What a key is started from: the last vote and the last block it signed, on a network."""
+        return struct.pack(">I", who) + bytes([flags]) + le(source) + le(target) + le(slot) + network
 
     def block_of(who, slot):
         return header(who, b"\0\0\0\1", root) + le(slot) + le(0) + secrets.token_bytes(96)
@@ -1198,7 +1228,10 @@ def test_record():
     # So a key can be started from a floor: the last vote and the last block it signed, as noted
     # on the export screen or as a beacon explorer shows them for the validator.
     emu = Emulator(started=False)
+    check("floor: refused before a network is enabled", emu.send(START, floor(12, 13, 101))[1] == NOT_ENABLED)
     assert emu.enable(root)[0] == 0x9000
+    check("floor: one read on another network is refused",
+          emu.send(START, floor(12, 13, 101, network=flipped(root, 5)))[1] == NOT_ENABLED)
     bad = {"nothing in it": floor(flags=0), "no flag": floor(12, 13, 101, flags=0),
            "an unknown flag": floor(12, 13, 101, flags=4),
            "a source above its target": floor(14, 13, 101), "a vote without its flag": floor(12, 13, 101, flags=2),
@@ -1244,6 +1277,108 @@ def test_record():
     check("floor: the record it left is kept after a restart",
           emu.send(ATTEST, vote(key, root, 13, 14))[1] == SLASHABLE
           and emu.send(ATTEST, vote(key, root, 14, 15))[1] == 0x9000)
+    emu.stop()
+
+
+def tool(emu, args, choice="Approve"):
+    """The daemon run for one of its commands on a key's record, and the press it waits for: its
+    exit code, what it printed, what it wrote to stderr, and the screens of the question, if any."""
+    emu.sock.close()  # the daemon takes the device for the length of the command
+    proc = subprocess.Popen([os.environ["DAEMON"], "--device", f"127.0.0.1:{emu.apdu}"] + args,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    seen = []
+    for _ in range(300):
+        if proc.poll() is not None:
+            break
+        if "is ready" not in emu.screen():
+            seen = emu.choose(choice)
+            break
+        time.sleep(0.1)
+    out, err = proc.communicate(timeout=60)
+    emu.sock = socket.create_connection(("127.0.0.1", emu.apdu), timeout=60)
+    return proc.returncode, out, err, seen
+
+
+def test_record_files():
+    """The daemon's commands for a derived key's record, a press each: the export written as an
+    EIP-3076 file and as the device's own, taken back after an update, and a key started from the
+    floor of an EIP-3076 file."""
+    if not os.environ.get("DAEMON"):
+        print("skip the record files: DAEMON is not set")
+        return
+    root, key = secrets.token_bytes(32), 5
+    folder = f"{WORK}-files"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    name = f"{folder}/key{key}"
+    last_block = header(key, b"\0\0\0\1", root) + le(100) + le(0) + secrets.token_bytes(96)
+
+    emu = Emulator(started=False)
+    code, _, err, seen = tool(emu, ["--enable-network", "0x" + root.hex()])
+    check("files: a network enabled by the daemon, after a press",
+          code == 0 and seen and seen[0] == "Enable / auto signing"
+          and emu.send(ATTEST, vote(key, root, 1, 2))[1] == NOT_STARTED, err)
+    pubkey = emu.pubkey(key)
+    code, _, err, seen = tool(emu, ["--start-new-key", str(key)])
+    check("files: a key started as new by the daemon, after a press",
+          code == 0 and seen and seen[0] == "Start key / as new" and emu.send(ATTEST, vote(key, root, 10, 11))[1] == 0x9000, err)
+    assert emu.send(BLOCK, last_block)[1] == 0x9000
+
+    code, out, err, _ = tool(emu, ["--export-record", str(key), "--to", name], "Reject")
+    check("files: an export rejected on the device writes nothing, and the key keeps signing",
+          code != 0 and "rejected" in err and not glob.glob(name + ".*")
+          and emu.send(ATTEST, vote(key, root, 11, 12))[1] == 0x9000, err)
+    code, out, err, seen = tool(emu, ["--export-record", str(key), "--to", name])
+    expected = {"metadata": {"interchange_format_version": "5", "genesis_validators_root": "0x" + root.hex()},
+                "data": [{"pubkey": "0x" + pubkey.hex(), "signed_blocks": [{"slot": "100"}],
+                          "signed_attestations": [{"source_epoch": "11", "target_epoch": "12"}]}]}
+    written = json.load(open(name + ".json")) if code == 0 else None
+    check("files: the export is written as an EIP-3076 file, with the record that the screen showed",
+          written == expected and seen[0] == "Export record / and stop key"
+          and plain(shown(seen, "Votes")) == "source11,target12" and plain(shown(seen, "Blocks")) == "slot100",
+          f"{err} {written}")
+    own = bytes.fromhex(open(name + ".record").read()) if code == 0 else b""
+    check("files: and as the device's own export, which is printed too",
+          len(own) == 141 and own[4:52] == pubkey and own[52:84] == root and out.strip() == own.hex())
+    check("files: the key no longer signs", emu.send(ATTEST, vote(key, root, 12, 13))[1] == STOPPED)
+    code, _, err, seen = tool(emu, ["--export-record", str(key), "--to", name])
+    check("files: an export is not written over an earlier one, and nothing is asked",
+          code != 0 and "exists already" in err and not seen, err)
+    emu.stop()
+
+    # An update: the device takes its own export back.
+    emu = Emulator(started=False)
+    assert emu.enable(root)[0] == 0x9000
+    code, _, err, seen = tool(emu, ["--import-record", name + ".record"])
+    check("files: after an update, the device's own export starts the key from its record",
+          code == 0 and seen[0] == "Import record / and start key" and plain(shown(seen, "Votes")) == "source11,target12"
+          and emu.send(ATTEST, vote(key, root, 11, 12))[1] == SLASHABLE
+          and emu.send(ATTEST, vote(key, root, 12, 13))[1] == 0x9000, err)
+    emu.stop()
+
+    # The EIP-3076 file, as another signer would write it: the key starts from its floor.
+    emu = Emulator(started=False)
+    assert emu.enable(root)[0] == 0x9000
+    elsewhere = dict(expected, metadata=dict(expected["metadata"], genesis_validators_root="0x" + secrets.token_bytes(32).hex()))
+    json.dump(elsewhere, open(f"{folder}/other-network.json", "w"))
+    code, _, err, seen = tool(emu, ["--start-key", str(key), "--from", f"{folder}/other-network.json"])
+    check("files: a file of another network is refused by the device before the screen, and the key is not started",
+          code != 0 and "another network" in err and not seen
+          and emu.send(ATTEST, vote(key, root, 12, 13))[1] == NOT_STARTED, err)
+    stranger = dict(expected, data=[dict(expected["data"][0], pubkey="0x" + emu.pubkey(key + 1).hex())])
+    json.dump(stranger, open(f"{folder}/other-key.json", "w"))
+    code, _, err, seen = tool(emu, ["--start-key", str(key), "--from", f"{folder}/other-key.json"])
+    check("files: a file with nothing for the key is refused before the screen",
+          code != 0 and "nothing for the key" in err and not seen, err)
+    code, _, err, seen = tool(emu, ["--start-key", str(key), "--from", name + ".json"])
+    check("files: a key starts from the floor of an EIP-3076 file, which the screen shows",
+          code == 0 and seen[0] == "Start key / from a floor" and plain(shown(seen, "Votes")) == "source11,target12"
+          and plain(shown(seen, "Blocks")) == "slot100", err)
+    refused = [emu.send(ATTEST, vote(key, root, source, target))[1] == SLASHABLE
+               for source, target in ((11, 12), (10, 13), (9, 10))]
+    check("files: it refuses the vote of the file, one that surrounds it, an older one, and the block",
+          all(refused) and emu.send(BLOCK, last_block)[1] == SLASHABLE, str(refused))
+    check("files: and signs the next vote", emu.send(ATTEST, vote(key, root, 12, 13))[1] == 0x9000)
     emu.stop()
 
 
@@ -2046,6 +2181,7 @@ def main():
         print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
         return bool(FAILED)
     test_record()  # first: it starts from a device as it is installed
+    test_record_files()
     emu = Emulator()
     test_enable(emu)
     test_swap_during_approval(emu)

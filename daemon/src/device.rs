@@ -7,7 +7,13 @@ use std::net::TcpStream;
 pub const OK: u16 = 0x9000;
 pub const SLASHABLE: u16 = 0xB101;
 pub const NOT_ENABLED: u16 = 0xB102;
+/// A key the device does not have, or one already started.
+pub const BAD_KEY: u16 = 0xB103;
+/// Another question is on the screen.
+pub const BUSY: u16 = 0xB104;
 pub const SETTING: u16 = 0xB106;
+/// An import or a floor that the device refuses.
+pub const BAD_IMPORT: u16 = 0xB107;
 pub const NOT_STARTED: u16 = 0xB108;
 pub const STOPPED: u16 = 0xB109;
 pub const UNREADABLE: u16 = 0xB10A;
@@ -21,6 +27,7 @@ pub const LOCKED: u16 = 0x5515;
 pub const WAITING: u16 = 0x6901;
 
 pub const PUBLIC_KEY: u8 = 0x06;
+pub const ENABLE: u8 = 0x20;
 pub const ATTESTATION: u8 = 0x21;
 pub const BLOCK: u8 = 0x22;
 pub const AGGREGATION_SLOT: u8 = 0x27;
@@ -36,6 +43,9 @@ pub const PAYLOAD_ATTESTATION: u8 = 0x38;
 pub const ENVELOPE: u8 = 0x39;
 pub const PREFERENCES: u8 = 0x3A;
 pub const DEPOSIT: u8 = 0x3B;
+pub const START_KEY: u8 = 0x35;
+pub const EXPORT_RECORD: u8 = 0x36;
+pub const IMPORT_RECORD: u8 = 0x37;
 /// The app refuses the duty as written: here, an envelope of another builder's payload.
 pub const BAD_DUTY: u16 = 0xB105;
 

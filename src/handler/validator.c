@@ -1223,10 +1223,11 @@ int handler_import_share(const uint8_t *d) {
     if (((d[74] & 1) == 0 && (source != 0 || target != 0)) || ((d[74] & 2) == 0 && block_slot != 0)) {
         return io_send_sw(SW_BAD_IMPORT);
     }
-    /* A share already held in another slot would get a second record. */
+    /* One share of a key per device. Another share of a key held in another slot would let this
+     * device give two partial signatures, enough to sign alone; the same share would get a second
+     * record. A device that takes a new share of its key takes it in the slot of the old one. */
     for (uint8_t i = 0; i < MAX_SHARES; i++) {
         if (i != d[0] && N_nv.shares[i].share.present == 1 &&
-            N_nv.shares[i].share.index == d[1] &&
             memcmp((const void *) N_nv.shares[i].share.group_pk, d + 2, 48) == 0) {
             return io_send_sw(SW_BAD_IMPORT);
         }
@@ -1430,9 +1431,11 @@ static void start_choice(bool approved) {
  * signed last, as they noted it at the export or as a beacon explorer shows it for the validator:
  * the key then starts from that record, and refuses what it would refuse had it signed those
  * itself. A floor needs no tag, since it can only raise the record: the worst a wrong one does is
- * to keep the key from signing until the chain is past it. (Floor: Zealynx.)
+ * to keep the key from signing until the chain is past it. (Floor: Zealynx.) It names its network,
+ * which has to be the one enabled: what a key signed on another network says nothing of this one.
  *
- * d: key 4 [| flags 1 | source 8 | target 8 | block slot 8], the flags as in an export.
+ * d: key 4 [| flags 1 | source 8 | target 8 | block slot 8 | genesis_validators_root 32], the
+ * flags as in an export.
  */
 int handler_start_key(const uint8_t *d, size_t len) {
     uint32_t key = U4BE(d, 0);
@@ -1453,6 +1456,9 @@ int handler_start_key(const uint8_t *d, size_t len) {
     g_record.floor = len > 4;
     if (g_record.floor) {
         const uint8_t *f = d + 4;
+        if (N_nv.enabled != 1 || memcmp((const void *) N_nv.genesis_root, f + 25, 32) != 0) {
+            return io_send_sw(SW_NOT_ENABLED);
+        }
         uint64_t source = le64(f + 1), target = le64(f + 9), block_slot = le64(f + 17);
         const uint64_t limit = 1000000000000ULL; /* keeps the numbers readable on the screen */
         /* A floor holds a vote, a block or both, each with its flag, and no vote has its source

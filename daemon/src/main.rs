@@ -12,6 +12,7 @@
 mod combine;
 mod device;
 mod http;
+mod record;
 mod ssz;
 mod usb;
 
@@ -82,6 +83,22 @@ struct Config {
     /// Addresses of the daemons that each hold a share. With them, this one holds no device.
     combine: Vec<String>,
     threshold: usize,
+    /// What an operator does with a derived key's record, in place of serving.
+    task: Option<Task>,
+}
+
+/// One press on the device each, with no daemon holding it.
+enum Task {
+    /// The key's record leaves the device, which stops the key: written as an EIP-3076 file for
+    /// another signer, and as the device's own export, which it takes back after an update.
+    Export { key: u32, to: String },
+    /// The device's own export, back: the key starts again from its record.
+    Import { from: String },
+    /// The key starts from the floor an EIP-3076 file gives it, or as new, having signed nothing.
+    Start { key: u32, from: Option<String> },
+    /// Automatic signing, for the network of this genesis_validators_root: the device names the
+    /// network, or shows its root in full.
+    Enable { root: [u8; 32] },
 }
 
 enum Failure {
@@ -962,8 +979,22 @@ fn arguments() -> Result<Config, String> {
         gloas: None,
         combine: Vec::new(),
         threshold: 2,
+        task: None,
     };
     let (mut version, mut root) = (None, None);
+    let (mut export, mut to, mut import, mut start, mut from, mut new) =
+        (None, None, None, None, None, None);
+    let mut enable = None;
+    let derived = |name: &str, value: &str| {
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|key| *key < FIRST_SLOT)
+            .ok_or(format!(
+                "{name}: the number of a derived key, from 0 to {}",
+                FIRST_SLOT - 1
+            ))
+    };
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let value = args.next().ok_or(format!("{name}: a value is expected"))?;
@@ -1002,11 +1033,172 @@ fn arguments() -> Result<Config, String> {
             "--gloas-fork-version" => {
                 config.gloas = Some(<[u8; 4]>::try_from(fixed(4)?).expect("4 bytes"))
             }
+            "--export-record" => export = Some(derived(&name, &value)?),
+            "--to" => to = Some(value),
+            "--import-record" => import = Some(value),
+            "--start-key" => start = Some(derived(&name, &value)?),
+            "--from" => from = Some(value),
+            "--start-new-key" => new = Some(derived(&name, &value)?),
+            "--enable-network" => {
+                enable = Some(<[u8; 32]>::try_from(fixed(32)?).expect("32 bytes"))
+            }
             _ => return Err(format!("{name}: unknown option")),
         }
     }
     config.genesis = version.zip(root);
+    let asked = [
+        export.is_some(),
+        import.is_some(),
+        start.is_some(),
+        new.is_some(),
+        enable.is_some(),
+    ];
+    if asked.iter().filter(|x| **x).count() > 1 {
+        return Err("one of --enable-network, --export-record, --import-record, --start-key and --start-new-key at a time".into());
+    }
+    if to.is_some() != export.is_some() {
+        return Err("--export-record KEY and --to NAME go together".into());
+    }
+    if from.is_some() != start.is_some() {
+        return Err("--start-key KEY and --from FILE go together: an EIP-3076 file. A key that never signed is started with --start-new-key".into());
+    }
+    if let Some(root) = enable {
+        config.task = Some(Task::Enable { root });
+        return Ok(config);
+    }
+    config.task = match (export, to, import, start, from, new) {
+        (Some(key), Some(to), ..) => Some(Task::Export { key, to }),
+        (_, _, Some(from), ..) => Some(Task::Import { from }),
+        (_, _, _, Some(key), from, _) => Some(Task::Start { key, from }),
+        (.., Some(key)) => Some(Task::Start { key, from: None }),
+        _ => None,
+    };
     Ok(config)
+}
+
+/// The answer to one of the record's commands, or why there is none, in an operator's words.
+fn record_answer(device: &mut Device, ins: u8, data: &[u8], key: u32) -> Result<Vec<u8>, String> {
+    let (answer, status) = device.send(ins, data).map_err(|e| e.to_string())?;
+    let why = match status {
+        device::OK => return Ok(answer),
+        device::DENIED => "rejected on the device: nothing changed".into(),
+        device::UNANSWERED => "not answered on the device within a minute: nothing changed".into(),
+        device::LOCKED => "the device is locked: enter its PIN".into(),
+        device::BUSY | device::WAITING => {
+            "another question is on the device's screen: answer it first".into()
+        }
+        device::NOT_ENABLED if ins == device::EXPORT_RECORD => {
+            "no network is enabled on the device".into()
+        }
+        device::NOT_ENABLED => {
+            "this is for another network than the one enabled on the device, if one is".into()
+        }
+        device::NOT_STARTED => {
+            format!("key {key} was never started on this install: it has no record to export")
+        }
+        device::STOPPED => format!(
+            "key {key} is stopped: its record was exported, and it starts again once that export is imported (--import-record)"
+        ),
+        device::BAD_KEY => format!("key {key} is already started, or is not a derived key"),
+        device::BAD_IMPORT if ins == device::IMPORT_RECORD => {
+            "the device refuses the export: it was changed, or made under another recovery phrase"
+                .into()
+        }
+        device::BAD_IMPORT => "the device refuses the floor".into(),
+        device::UNREADABLE => format!("the device can't read the record of key {key}"),
+        status => format!("the device answered {status:04X}"),
+    };
+    Err(why)
+}
+
+/// A network by its genesis_validators_root, as an operator knows it.
+fn network_name(root: &[u8; 32]) -> String {
+    let names = ["Mainnet", "Hoodi", "Sepolia"];
+    let text = hex::encode(root);
+    match CAPELLA.iter().position(|(known, _)| *known == text) {
+        Some(i) => names[i].into(),
+        None => format!("the network of genesis_validators_root 0x{text}"),
+    }
+}
+
+fn record_task(config: &Config, task: &Task) -> Result<(), String> {
+    let mut device =
+        Device::connect(&config.device).map_err(|e| format!("device at {}: {e}", config.device))?;
+    match task {
+        Task::Export { key, to } => {
+            let (file, own) = (format!("{to}.json"), format!("{to}.record"));
+            for path in [&file, &own] {
+                if std::path::Path::new(path).exists() {
+                    return Err(format!(
+                        "{path} exists already: give another name with --to"
+                    ));
+                }
+            }
+            eprintln!("key {key}: approve the export on the device. The key then signs nothing until its export is imported.");
+            let blob = record_answer(&mut device, device::EXPORT_RECORD, &key.to_be_bytes(), *key)?;
+            let export = record::read_export(&blob)?;
+            // Written out first, in case a file can't be: asked again, a stopped key gives the
+            // same export.
+            println!("{}", hex::encode(&blob));
+            let text = serde_json::to_string_pretty(&record::interchange(&export))
+                .map_err(|e| e.to_string())?;
+            std::fs::write(&own, hex::encode(&blob) + "\n").map_err(|e| format!("{own}: {e}"))?;
+            std::fs::write(&file, text + "\n").map_err(|e| format!("{file}: {e}"))?;
+            eprintln!(
+                "key {key}, 0x{}, on {}: {}.\n{file}: EIP-3076, for another signer.\n{own}: for this device, after an update (--import-record).",
+                hex::encode(export.pubkey),
+                network_name(&export.root),
+                export.floor
+            );
+        }
+        Task::Import { from } => {
+            let text = std::fs::read_to_string(from).map_err(|e| format!("{from}: {e}"))?;
+            let blob = hex::decode(text.trim().trim_start_matches("0x"))
+                .map_err(|_| format!("{from}: not an export written in hex"))?;
+            let export = record::read_export(&blob).map_err(|e| format!("{from}: {e}"))?;
+            eprintln!(
+                "key {}, 0x{}, on {}: {}.\nApprove on the device if its screen shows the same, or a later record that this install holds.",
+                export.key,
+                hex::encode(export.pubkey),
+                network_name(&export.root),
+                export.floor
+            );
+            record_answer(&mut device, device::IMPORT_RECORD, &blob, export.key)?;
+            eprintln!("key {} started from its record", export.key);
+        }
+        Task::Enable { root } => {
+            eprintln!(
+                "{}: approve on the device if its screen shows it.",
+                network_name(root)
+            );
+            record_answer(&mut device, device::ENABLE, root, 0)?;
+            eprintln!("automatic signing enabled for {}", network_name(root));
+        }
+        Task::Start { key, from: None } => {
+            eprintln!("key {key}: approve on the device only if this key has never signed, here or in another signer.");
+            record_answer(&mut device, device::START_KEY, &key.to_be_bytes(), *key)?;
+            eprintln!("key {key} started as new");
+        }
+        Task::Start {
+            key,
+            from: Some(from),
+        } => {
+            let pubkey = record_answer(&mut device, device::PUBLIC_KEY, &key.to_be_bytes(), *key)?;
+            let text = std::fs::read_to_string(from).map_err(|e| format!("{from}: {e}"))?;
+            let file: Value = serde_json::from_str(&text).map_err(|e| format!("{from}: {e}"))?;
+            let (floor, root) =
+                record::floor(&file, &pubkey).map_err(|e| format!("{from}: {e}"))?;
+            eprintln!(
+                "key {key}, 0x{}, on {}: {floor}.\nApprove on the device if its screen shows the same, or a later record that this install holds.",
+                hex::encode(&pubkey),
+                network_name(&root)
+            );
+            let command = record::floor_command(*key, &floor, &root);
+            record_answer(&mut device, device::START_KEY, &command, *key)?;
+            eprintln!("key {key} started from the floor of {from}");
+        }
+    }
+    Ok(())
 }
 
 /// For the tests: the roots this daemon gives the device for a Gloas payload envelope, so that
@@ -1034,12 +1226,10 @@ fn ssz_roots(file: &str) -> Result<(), String> {
 }
 
 fn main() {
-    let run = |config: Config| {
-        if config.combine.is_empty() {
-            serve(&config)
-        } else {
-            serve_combined(&config)
-        }
+    let run = |config: Config| match &config.task {
+        Some(task) => record_task(&config, task),
+        None if config.combine.is_empty() => serve(&config),
+        None => serve_combined(&config),
     };
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--ssz-roots" {
@@ -1069,6 +1259,7 @@ mod tests {
             gloas: None,
             combine: Vec::new(),
             threshold: 2,
+            task: None,
         }
     }
 

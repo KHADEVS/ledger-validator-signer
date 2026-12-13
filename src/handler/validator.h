@@ -53,8 +53,9 @@ int handler_import_share(const uint8_t *data);
 #define RECORD_BODY 109
 #define RECORD_SIZE (RECORD_BODY + 32)
 
-/* What a key may be started from: flags 1 | source 8 | target 8 | block slot 8, little endian. */
-#define FLOOR_SIZE 25
+/* What a key may be started from: flags 1 | source 8 | target 8 | block slot 8, little endian,
+ * then the genesis_validators_root 32 of the network the floor was read on. */
+#define FLOOR_SIZE 57
 int handler_start_key(const uint8_t *d, size_t len);
 int handler_export_record(uint32_t key);
 int handler_import_record(const uint8_t *data);
