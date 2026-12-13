@@ -403,6 +403,10 @@ def main():
         return fetch()
     check(f"vectors of consensus-specs {RELEASE} found under {SPEC}", bool(forks_of("mainnet")),
           "" if forks_of("mainnet") else "run it with --fetch first")
+    # A fetch made before a container was added to CONTAINERS kept none of its cases.
+    missing = [c for c in CONTAINERS if not glob.glob(f"{SPEC}/tests/mainnet/*/ssz_static/{c}")]
+    check("every container has its vectors there", not missing,
+          f"none of {', '.join(missing)}: run it with --fetch again" if missing else "")
     if run.FAILED:
         return True
     device = Device()
