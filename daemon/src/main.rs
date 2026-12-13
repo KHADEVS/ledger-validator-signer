@@ -18,7 +18,7 @@ mod usb;
 
 use device::Device;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ const BODY_LIMIT: usize = 64 << 20;
 /// would hold it back as long as a signature takes. Meanwhile the device signs only the votes and
 /// sync committee messages, which can't wait either; the rest waits at most this long.
 const HOLD: Duration = Duration::from_secs(2);
+/// How long the device has to be left idle before it signs a RANDAO reveal ahead. The duties of a
+/// slot come in bursts, at its start and when its votes and aggregates are due, and a reveal
+/// signed ahead holds the device for as long as any signature: it is signed in a lull.
+const IDLE: Duration = Duration::from_millis(1500);
 /// Capella's fork version on the networks the device shows by name: Mainnet, Hoodi and Sepolia,
 /// by genesis_validators_root.
 const CAPELLA: [(&str, [u8; 4]); 3] = [
@@ -92,6 +96,8 @@ struct Config {
     threshold: usize,
     /// What an operator does with a derived key's record, in place of serving.
     task: Option<Task>,
+    /// Whether the RANDAO reveals of the keys' current and next epochs are signed ahead.
+    randao_ahead: bool,
 }
 
 /// One press on the device each, with no daemon holding it.
@@ -272,6 +278,11 @@ struct Kept {
 const KEPT: usize = 4096;
 
 impl Kept {
+    /// Whether the device's answer to the command is here.
+    fn has(&self, ins: u8, data: &[u8]) -> bool {
+        self.answers.contains_key(&(ins, data.to_vec()))
+    }
+
     /// The device's answer to the command, from here if it was given before, else from `device`.
     /// A refusal is not kept.
     fn answer(
@@ -299,6 +310,90 @@ impl Kept {
 /// `ask`, for a command whose answer is kept.
 fn ask_kept(device: &mut Device, kept: &mut Kept, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
     kept.answer(ins, data, || ask(device, ins, data))
+}
+
+/// What the device signs for a RANDAO reveal: the header and the epoch.
+fn randao_duty(key: u32, r: &Value) -> Res<Vec<u8>> {
+    let epoch = &r["randao_reveal"]["epoch"];
+    let mut duty = header(key, r, number(epoch, "epoch")?)?;
+    duty.extend(le(epoch, "epoch")?);
+    Ok(duty)
+}
+
+/// The epoch a request names when it is the key's current one: a vote's target, a sync committee
+/// message's slot, a block's slot, a reveal's epoch. Selection proofs are asked epochs ahead, and
+/// the rest follows one of these.
+fn current_epoch(kind: &str, r: &Value) -> Option<u64> {
+    match kind {
+        "ATTESTATION" => number(&r["attestation"]["target"]["epoch"], "").ok(),
+        "SYNC_COMMITTEE_MESSAGE" => number(&r["sync_committee_message"]["slot"], "")
+            .ok()
+            .map(|slot| slot / 32),
+        "BLOCK_V2" => number(&r["beacon_block"]["block_header"]["slot"], "")
+            .ok()
+            .map(|slot| slot / 32),
+        "RANDAO_REVEAL" => number(&r["randao_reveal"]["epoch"], "").ok(),
+        _ => None,
+    }
+}
+
+/// RANDAO reveals to sign before they are asked for. A reveal depends only on the key and the
+/// epoch, and the device keeps no record of it, so one signed ahead and kept is the very one the
+/// client gets when it proposes: the proposal is then a single signature on the device, the
+/// block. Gloas leaves a block 3 s, and a reveal, the node's wait for a builder's bid and a block,
+/// a second of the chip each for the two signatures, run past that as soon as the device is busy
+/// when the slot begins. A request that names a key's current epoch puts the reveals of that
+/// epoch and the next in line, under the fork version its `fork_info` gives for each. They are
+/// signed one at a time, when the device has been idle for `IDLE`. A reveal of an epoch after a
+/// fork the request did not know of is signed under the old version, and is then not used.
+#[derive(Default)]
+struct Ahead {
+    /// What the device signs for each reveal, by epoch and the device's number for the key.
+    due: BTreeMap<(u64, u32), Vec<u8>>,
+}
+
+/// The most reveals in line: the current and next epoch of every key and share.
+const AHEAD: usize = 2 * (FIRST_SLOT + SLOTS) as usize;
+
+impl Ahead {
+    /// Puts in line the reveals a request for the key in `slot` points to, unless they are kept.
+    fn note(&mut self, slot: u32, kind: &str, r: &Value, kept: &Kept) {
+        let Some(epoch) = current_epoch(kind, r) else {
+            return;
+        };
+        // The reveals of the key's past epochs are of no more use.
+        self.due.retain(|&(e, s), _| s != slot || e >= epoch);
+        for e in [epoch, epoch.saturating_add(1)] {
+            let request =
+                json!({ "fork_info": r["fork_info"], "randao_reveal": { "epoch": e.to_string() } });
+            if let Ok(duty) = randao_duty(slot, &request) {
+                if !kept.has(device::RANDAO, &duty) {
+                    self.due.entry((e, slot)).or_insert(duty);
+                }
+            }
+        }
+        while self.due.len() > AHEAD {
+            self.due.pop_last();
+        }
+    }
+
+    /// Whether a reveal is in line that is not kept already.
+    fn waiting(&self, kept: &Kept) -> bool {
+        self.due
+            .values()
+            .any(|duty| !kept.has(device::RANDAO, duty))
+    }
+
+    /// The next reveal to sign, of the earliest epoch, with its epoch and the device's number for
+    /// the key, leaving out those kept since.
+    fn take(&mut self, kept: &Kept) -> Option<((u64, u32), Vec<u8>)> {
+        while let Some((at, duty)) = self.due.pop_first() {
+            if !kept.has(device::RANDAO, &duty) {
+                return Some((at, duty));
+            }
+        }
+        None
+    }
 }
 
 /// The fork version an exit is signed with. Since Deneb the chain checks every exit under
@@ -434,12 +529,7 @@ fn sign(
             duty.extend(le(slot, "slot")?);
             ask_kept(device, kept, device::AGGREGATION_SLOT, &duty)
         }
-        "RANDAO_REVEAL" => {
-            let epoch = &r["randao_reveal"]["epoch"];
-            let mut duty = header(key, r, number(epoch, "epoch")?)?;
-            duty.extend(le(epoch, "epoch")?);
-            ask_kept(device, kept, device::RANDAO, &duty)
-        }
+        "RANDAO_REVEAL" => ask_kept(device, kept, device::RANDAO, &randao_duty(key, r)?),
         "SYNC_COMMITTEE_MESSAGE" => {
             let m = &r["sync_committee_message"];
             let mut duty = header(key, r, number(&m["slot"], "slot")? / 32)?;
@@ -1042,18 +1132,39 @@ fn serve(config: &Config) -> Result<(), String> {
     let incoming = queue.clone();
     std::thread::spawn(move || receive(requests, &keys, &shares, &incoming));
     let mut kept = Kept::default();
+    let mut ahead = Ahead::default();
     // The device signs one request at a time, the first in the order of `rank` of those waiting.
     // After a RANDAO reveal or a Gloas block it is kept for the proposal's next request, until
-    // that comes or for `HOLD`, and signs only votes and sync committee messages meanwhile.
+    // that comes or for `HOLD`, and signs only votes and sync committee messages meanwhile. Left
+    // idle for `IDLE`, it signs a RANDAO reveal ahead, if one is in line.
     let mut held: Option<Instant> = None;
     loop {
         let next = match held.and_then(|until| queue.next_before(until, 1)) {
             Some(next) => next,
             None => {
                 held = None;
-                queue.next()
+                if !config.randao_ahead || !ahead.waiting(&kept) {
+                    queue.next()
+                } else if let Some(next) = queue.next_before(Instant::now() + IDLE, u8::MAX) {
+                    next
+                } else {
+                    if let Some(((epoch, slot), duty)) = ahead.take(&kept) {
+                        // A refusal is left for the request itself to meet, with its reason.
+                        let started = Instant::now();
+                        let said = match ask_kept(&mut device, &mut kept, device::RANDAO, &duty) {
+                            Ok(_) => format!("signed in {} ms", started.elapsed().as_millis()),
+                            Err(Device(why)) => format!("not signed: {why}"),
+                            Err(_) => "not signed".to_owned(),
+                        };
+                        eprintln!("key {slot}: the RANDAO reveal of epoch {epoch} ahead, {said}");
+                    }
+                    continue;
+                }
             }
         };
+        if config.randao_ahead {
+            ahead.note(next.slot, &next.kind, &next.parsed, &kept);
+        }
         if next.rank == 0 {
             held = None;
         }
@@ -1096,6 +1207,7 @@ fn arguments() -> Result<Config, String> {
         combine: Vec::new(),
         threshold: 2,
         task: None,
+        randao_ahead: true,
     };
     let (mut version, mut root) = (None, None);
     let (mut export, mut to, mut import, mut start, mut from, mut new) =
@@ -1148,6 +1260,13 @@ fn arguments() -> Result<Config, String> {
             }
             "--gloas-fork-version" => {
                 config.gloas = Some(<[u8; 4]>::try_from(fixed(4)?).expect("4 bytes"))
+            }
+            "--randao-ahead" => {
+                config.randao_ahead = match value.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err("--randao-ahead: yes or no".into()),
+                }
             }
             "--export-record" => export = Some(derived(&name, &value)?),
             "--to" => to = Some(value),
@@ -1376,6 +1495,7 @@ mod tests {
             combine: Vec::new(),
             threshold: 2,
             task: None,
+            randao_ahead: false,
         }
     }
 
@@ -1724,5 +1844,131 @@ mod tests {
         }
         // Only the first one kept was forgotten.
         assert_eq!(asked, [0]);
+    }
+
+    /// A request of `kind` for epoch `epoch`, on a network whose fork `fork_epoch` changed the
+    /// version from 1 to 2.
+    fn at_epoch(kind: &str, epoch: u64, fork_epoch: u64) -> Value {
+        let mut r = json!({
+            "type": kind,
+            "fork_info": {
+                "fork": {
+                    "previous_version": "0x00000001",
+                    "current_version": "0x00000002",
+                    "epoch": fork_epoch.to_string(),
+                },
+                "genesis_validators_root": format!("0x{}", "42".repeat(32)),
+            },
+        });
+        let slot = (epoch * 32 + 5).to_string();
+        match kind {
+            "ATTESTATION" => r["attestation"] = json!({ "target": { "epoch": epoch.to_string() } }),
+            "SYNC_COMMITTEE_MESSAGE" => r["sync_committee_message"] = json!({ "slot": slot }),
+            "BLOCK_V2" => r["beacon_block"] = json!({ "block_header": { "slot": slot } }),
+            "RANDAO_REVEAL" => r["randao_reveal"] = json!({ "epoch": epoch.to_string() }),
+            _ => r["aggregation_slot"] = json!({ "slot": slot }),
+        }
+        r
+    }
+
+    #[test]
+    fn a_reveal_signed_ahead_is_the_one_the_proposal_asks_for() {
+        let (mut ahead, mut kept) = (Ahead::default(), Kept::default());
+        ahead.note(3, "ATTESTATION", &at_epoch("ATTESTATION", 9, 0), &kept);
+        let mut signed = Vec::new();
+        while let Some((_, duty)) = ahead.take(&kept) {
+            let answer = kept.answer(device::RANDAO, &duty, || Ok(vec![duty[duty.len() - 8]; 96]));
+            assert!(answer.is_ok());
+            signed.push(duty);
+        }
+        // This epoch's reveal and the next one's, in that order.
+        for (duty, epoch) in signed.iter().zip([9, 10]) {
+            assert_eq!(
+                Some(duty),
+                randao_duty(3, &at_epoch("RANDAO_REVEAL", epoch, 0))
+                    .ok()
+                    .as_ref()
+            );
+        }
+        assert_eq!(signed.len(), 2);
+        // The proposal's own request finds it kept: the device is not asked.
+        let Ok(asked) = randao_duty(3, &at_epoch("RANDAO_REVEAL", 10, 0)) else {
+            panic!("no duty for the request")
+        };
+        let answer = kept.answer(device::RANDAO, &asked, || panic!("asked of the device"));
+        assert_eq!(answer.ok(), Some(vec![10; 96]));
+        // Nothing is left in line, and the same epochs noted again put nothing back.
+        ahead.note(
+            3,
+            "SYNC_COMMITTEE_MESSAGE",
+            &at_epoch("SYNC_COMMITTEE_MESSAGE", 9, 0),
+            &kept,
+        );
+        assert!(!ahead.waiting(&kept) && ahead.take(&kept).is_none());
+    }
+
+    #[test]
+    fn a_reveal_is_put_in_line_by_the_requests_that_name_the_current_epoch() {
+        let kept = Kept::default();
+        for kind in [
+            "ATTESTATION",
+            "SYNC_COMMITTEE_MESSAGE",
+            "BLOCK_V2",
+            "RANDAO_REVEAL",
+        ] {
+            let mut ahead = Ahead::default();
+            ahead.note(0, kind, &at_epoch(kind, 4, 0), &kept);
+            assert_eq!(
+                ahead.due.keys().copied().collect::<Vec<_>>(),
+                [(4, 0), (5, 0)],
+                "{kind}"
+            );
+        }
+        // A selection proof is asked epochs ahead, and an aggregate follows a vote.
+        for kind in [
+            "AGGREGATION_SLOT",
+            "SYNC_COMMITTEE_SELECTION_PROOF",
+            "AGGREGATE_AND_PROOF",
+        ] {
+            let mut ahead = Ahead::default();
+            ahead.note(0, kind, &at_epoch(kind, 4, 0), &kept);
+            assert!(ahead.due.is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_key_s_past_epochs_leave_the_line_and_the_earliest_epoch_goes_first() {
+        let (mut ahead, kept) = (Ahead::default(), Kept::default());
+        ahead.note(1, "ATTESTATION", &at_epoch("ATTESTATION", 7, 0), &kept);
+        ahead.note(2, "ATTESTATION", &at_epoch("ATTESTATION", 6, 0), &kept);
+        ahead.note(1, "ATTESTATION", &at_epoch("ATTESTATION", 8, 0), &kept);
+        assert_eq!(
+            ahead.due.keys().copied().collect::<Vec<_>>(),
+            [(6, 2), (7, 2), (8, 1), (9, 1)]
+        );
+        assert_eq!(
+            ahead.take(&kept),
+            randao_duty(2, &at_epoch("RANDAO_REVEAL", 6, 0))
+                .ok()
+                .map(|duty| ((6, 2), duty))
+        );
+    }
+
+    #[test]
+    fn a_reveal_after_a_fork_is_signed_under_the_version_the_request_gives_for_it() {
+        let (mut ahead, kept) = (Ahead::default(), Kept::default());
+        // The fork comes at epoch 5: the reveal of epoch 4 is under version 1, of epoch 5 under 2.
+        ahead.note(0, "ATTESTATION", &at_epoch("ATTESTATION", 4, 5), &kept);
+        let versions: Vec<_> = ahead.due.values().map(|duty| duty[4..8].to_vec()).collect();
+        assert_eq!(versions, [vec![0, 0, 0, 1], vec![0, 0, 0, 2]]);
+    }
+
+    #[test]
+    fn the_line_has_room_for_every_key_and_share_twice() {
+        let (mut ahead, kept) = (Ahead::default(), Kept::default());
+        for slot in 0..100 {
+            ahead.note(slot, "ATTESTATION", &at_epoch("ATTESTATION", 4, 0), &kept);
+        }
+        assert_eq!(ahead.due.len(), AHEAD);
     }
 }

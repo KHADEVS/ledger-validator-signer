@@ -2015,6 +2015,74 @@ def test_serving_order():
         emu.stop()
 
 
+def test_randao_ahead():
+    """A RANDAO reveal depends only on the key and the epoch, and the device keeps no record of it.
+    Left idle after a vote, the daemon signs the reveals of the vote's epoch and of the next one,
+    and keeps them: a proposal in either epoch then takes one signature on the device, the block's.
+    Shown by stopping the emulator after the vote: those two reveals are still answered, and the
+    next epoch's is not. With --randao-ahead no, nothing is signed ahead."""
+    exe = os.environ.get("DAEMON")
+    if not exe:
+        print("skip the RANDAO reveals signed ahead: DAEMON is not set")
+        return
+    url = "http://127.0.0.1:9100"
+    fulu = bytes.fromhex("06000000")
+    info = {"fork": {"previous_version": "0x05000000", "current_version": "0x" + fulu.hex(), "epoch": "411392"},
+            "genesis_validators_root": "0x" + MAINNET.hex()}
+    epoch = 420000
+    vote = {"type": "ATTESTATION", "fork_info": info, "attestation": {
+        "slot": str(32 * epoch + 3), "index": "0", "beacon_block_root": "0x" + "22" * 32,
+        "source": {"epoch": str(epoch - 1), "root": "0x" + "33" * 32},
+        "target": {"epoch": str(epoch), "root": "0x" + "44" * 32}}}
+
+    def reveal(e):
+        """The reveal of epoch `e`: answered and valid, and what came back."""
+        request = {"type": "RANDAO_REVEAL", "fork_info": info, "randao_reveal": {"epoch": str(e)}}
+        status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", request, "application/json")
+        root = sha(pad(le(e)), domain(b"\2\0\0\0", fulu, MAINNET))
+        try:
+            ok = status == 200 and bls.Verify(unhex(key), root, unhex(json.loads(text)["signature"]))
+        except (ValueError, KeyError):
+            ok = False
+        return ok, f"{status} {text[:80]}"
+
+    for ahead in ("yes", "no"):
+        emu = Emulator()
+        assert emu.enable(MAINNET)[0] == 0x9000
+        emu.sock.close()  # the daemon takes the device from here
+        log_name = f"ahead-{ahead}.log"
+        arguments = ["--device", "127.0.0.1:9999", "--listen", "127.0.0.1:9100", "--keys", "1", "--randao-ahead", ahead]
+        daemon = start_daemon(exe, arguments, url, log_name)
+        try:
+            key = json.loads(http("GET", url + "/api/v1/eth2/publicKeys")[1])[0]
+            status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", vote, "application/json")
+            assert status == 200, f"{status} {text[:80]}"
+            # Each reveal waits for the device to be idle 1.5 s.
+            until, said = time.monotonic() + (30 if ahead == "yes" else 6), ""
+            while time.monotonic() < until and said.count(" ahead, ") < 2:
+                time.sleep(0.25)
+                with open(f"{WORK}/{log_name}") as log:
+                    said = log.read()
+            emu.stop()
+            lines = [line for line in said.splitlines() if " ahead, " in line]
+            if ahead == "yes":
+                check("ahead: left idle after a vote, the daemon signs the reveals of its epoch and the next",
+                      len(lines) == 2 and all("signed in" in line for line in lines)
+                      and f"epoch {epoch} " in lines[0] and f"epoch {epoch + 1} " in lines[1], str(lines))
+                check("ahead: the device gone, the reveal of the vote's epoch is still answered", *reveal(epoch))
+                check("ahead: and so is the next epoch's", *reveal(epoch + 1))
+                ok, detail = reveal(epoch + 2)
+                check("ahead: control, the epoch after is not: it needs the device", not ok, detail)
+            else:
+                check("ahead: with --randao-ahead no, nothing is signed ahead", lines == [], str(lines))
+                ok, detail = reveal(epoch + 1)
+                check("ahead: and with the device gone, the next epoch's reveal is not answered", not ok, detail)
+        finally:
+            daemon.terminate()
+            daemon.wait(20)
+            emu.stop()
+
+
 def start_daemon(exe, arguments, url, log_name):
     log = open(f"{WORK}/{log_name}", "w")
     daemon = subprocess.Popen([exe] + arguments, stdout=log, stderr=log)
@@ -2230,6 +2298,7 @@ def main():
     test_exit_version()
     test_aggregate_without_fork_name()
     test_serving_order()
+    test_randao_ahead()
     test_combiner()
     print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
     return bool(FAILED)
