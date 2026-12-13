@@ -18,6 +18,7 @@ mod usb;
 
 use device::Device;
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -246,6 +247,54 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
     }
 }
 
+/// Answers that the device gives the same every time, and may give again: selection proofs and
+/// RANDAO reveals. Each depends on the key and on what is signed alone, and the device keeps no
+/// record of it. A client that gave up waiting for one and asks again, as Vero does with a whole
+/// batch of selection proofs when one of them is late, gets it from here when its turn comes, and
+/// the device stays free for the duties.
+#[derive(Default)]
+struct Kept {
+    /// The command and its data, which name the key, the network, the fork and what is signed.
+    answers: HashMap<(u8, Vec<u8>), Vec<u8>>,
+    /// The order they were kept in: the oldest is forgotten first.
+    order: VecDeque<(u8, Vec<u8>)>,
+}
+
+/// How many answers are kept, in under two megabytes: the selection proofs of 32 keys for over a
+/// hundred epochs, or of 4 keys that sit in every subcommittee of the sync committee for nearly
+/// eight.
+const KEPT: usize = 4096;
+
+impl Kept {
+    /// The device's answer to the command, from here if it was given before, else from `device`.
+    /// A refusal is not kept.
+    fn answer(
+        &mut self,
+        ins: u8,
+        data: &[u8],
+        device: impl FnOnce() -> Res<Vec<u8>>,
+    ) -> Res<Vec<u8>> {
+        let key = (ins, data.to_vec());
+        if let Some(answer) = self.answers.get(&key) {
+            return Ok(answer.clone());
+        }
+        let answer = device()?;
+        if self.order.len() >= KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.answers.remove(&oldest);
+            }
+        }
+        self.answers.insert(key.clone(), answer.clone());
+        self.order.push_back(key);
+        Ok(answer)
+    }
+}
+
+/// `ask`, for a command whose answer is kept.
+fn ask_kept(device: &mut Device, kept: &mut Kept, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
+    kept.answer(ins, data, || ask(device, ins, data))
+}
+
 /// The fork version an exit is signed with. Since Deneb the chain checks every exit under
 /// Capella's version, whatever the fork of the day (EIP-7044). Some validator clients put that
 /// version in the request and others send the fork of the day and leave the rule to the signer,
@@ -346,6 +395,7 @@ fn since_electra(config: &Config, fork: [u8; 4], network: &[u8]) -> Res<u8> {
 
 fn sign(
     device: &mut Device,
+    kept: &mut Kept,
     config: &Config,
     key: u32,
     public_key: &[u8],
@@ -376,13 +426,13 @@ fn sign(
             let slot = &r["aggregation_slot"]["slot"];
             let mut duty = header(key, r, number(slot, "slot")? / 32)?;
             duty.extend(le(slot, "slot")?);
-            ask(device, device::AGGREGATION_SLOT, &duty)
+            ask_kept(device, kept, device::AGGREGATION_SLOT, &duty)
         }
         "RANDAO_REVEAL" => {
             let epoch = &r["randao_reveal"]["epoch"];
             let mut duty = header(key, r, number(epoch, "epoch")?)?;
             duty.extend(le(epoch, "epoch")?);
-            ask(device, device::RANDAO, &duty)
+            ask_kept(device, kept, device::RANDAO, &duty)
         }
         "SYNC_COMMITTEE_MESSAGE" => {
             let m = &r["sync_committee_message"];
@@ -395,7 +445,7 @@ fn sign(
             let mut duty = header(key, r, number(&m["slot"], "slot")? / 32)?;
             duty.extend(le(&m["slot"], "slot")?);
             duty.extend(le(&m["subcommittee_index"], "subcommittee_index")?);
-            ask(device, device::SYNC_SELECTION, &duty)
+            ask_kept(device, kept, device::SYNC_SELECTION, &duty)
         }
         "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF" => {
             let m = &r["contribution_and_proof"];
@@ -950,6 +1000,7 @@ fn serve(config: &Config) -> Result<(), String> {
     let queue = Arc::new(Queue::default());
     let incoming = queue.clone();
     std::thread::spawn(move || receive(requests, &keys, &shares, &incoming));
+    let mut kept = Kept::default();
     // The device signs one request at a time, the first in the order of `rank` of those waiting.
     loop {
         let next = queue.next();
@@ -964,7 +1015,14 @@ fn serve(config: &Config) -> Result<(), String> {
             );
             continue;
         }
-        let outcome = sign(&mut device, config, next.slot, &next.key, &next.parsed);
+        let outcome = sign(
+            &mut device,
+            &mut kept,
+            config,
+            next.slot,
+            &next.key,
+            &next.parsed,
+        );
         reply(next.request, outcome);
     }
 }
@@ -1484,5 +1542,66 @@ mod tests {
             ..config(None)
         };
         assert_eq!(deposit_network(&shadow, [0, 0, 0, 0]).ok(), Some([8; 32]));
+    }
+
+    #[test]
+    fn a_proof_asked_again_is_not_asked_of_the_device() {
+        let mut kept = Kept::default();
+        let mut asked = 0;
+        for _ in 0..3 {
+            let answer = kept.answer(device::AGGREGATION_SLOT, &[1, 2], || {
+                asked += 1;
+                Ok(vec![9; 96])
+            });
+            assert_eq!(answer.ok(), Some(vec![9; 96]));
+        }
+        assert_eq!(asked, 1);
+        // Other data, or another command with the same data, goes to the device.
+        for (ins, data) in [(device::AGGREGATION_SLOT, [1, 3]), (device::RANDAO, [1, 2])] {
+            let answer = kept.answer(ins, &data, || {
+                asked += 1;
+                Ok(vec![ins; 96])
+            });
+            assert_eq!(answer.ok(), Some(vec![ins; 96]));
+        }
+        assert_eq!(asked, 3);
+    }
+
+    #[test]
+    fn a_refusal_is_not_kept() {
+        let mut kept = Kept::default();
+        let mut asked = 0;
+        for _ in 0..2 {
+            let answer = kept.answer(device::SYNC_SELECTION, &[4], || {
+                asked += 1;
+                Err(Device("the device is locked: enter its PIN".into()))
+            });
+            assert!(matches!(answer, Err(Device(_))));
+        }
+        assert_eq!(asked, 2);
+        assert!(kept.answers.is_empty() && kept.order.is_empty());
+    }
+
+    #[test]
+    fn the_oldest_answers_are_forgotten_first() {
+        let mut kept = Kept::default();
+        for n in 0..=KEPT as u32 {
+            let data = n.to_le_bytes();
+            assert!(kept
+                .answer(device::RANDAO, &data, || Ok(data.to_vec()))
+                .is_ok());
+        }
+        assert_eq!((kept.answers.len(), kept.order.len()), (KEPT, KEPT));
+        let mut asked = Vec::new();
+        for n in [1u32, KEPT as u32, 0] {
+            let data = n.to_le_bytes();
+            let answer = kept.answer(device::RANDAO, &data, || {
+                asked.push(n);
+                Ok(data.to_vec())
+            });
+            assert_eq!(answer.ok(), Some(data.to_vec()));
+        }
+        // Only the first one kept was forgotten.
+        assert_eq!(asked, [0]);
     }
 }
