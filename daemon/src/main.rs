@@ -20,7 +20,7 @@ use device::Device;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The device numbers the slots of imported shares after its own keys.
 const FIRST_SLOT: u32 = 32;
@@ -30,6 +30,12 @@ const WAIT: Duration = Duration::from_secs(150);
 /// The largest request read. Since Gloas an envelope carries a whole execution payload: a block's
 /// transactions can run to megabytes, and twice that written in hex.
 const BODY_LIMIT: usize = 64 << 20;
+/// How long the device is kept for the next request of a proposal. A client asks for the block once
+/// it has the RANDAO reveal, and since Gloas for the payload's envelope once it has the block: the
+/// next request comes a fraction of a second later, and a selection proof started in between
+/// would hold it back as long as a signature takes. Meanwhile the device signs only the votes and
+/// sync committee messages, which can't wait either; the rest waits at most this long.
+const HOLD: Duration = Duration::from_secs(2);
 /// Capella's fork version on the networks the device shows by name: Mainnet, Hoodi and Sepolia,
 /// by genesis_validators_root.
 const CAPELLA: [(&str, [u8; 4]); 3] = [
@@ -700,6 +706,41 @@ impl Queue {
             .expect("a request");
         list.remove(first)
     }
+
+    /// The request to serve next among those of rank `most` or lower, as soon as one is waiting,
+    /// or none if none has come by `until`.
+    fn next_before(&self, until: Instant, most: u8) -> Option<Waiting> {
+        let mut list = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let first = (0..list.len())
+                .filter(|&at| list[at].rank <= most)
+                .min_by_key(|&at| (list[at].rank, list[at].number));
+            if let Some(first) = first {
+                return Some(list.remove(first));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            list = self
+                .added
+                .wait_timeout(list, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Whether a request is followed by another of the same proposal: the block after the RANDAO
+/// reveal, and since Gloas the payload's envelope after the block.
+fn proposal_goes_on(kind: &str, parsed: &Value) -> bool {
+    match kind {
+        "RANDAO_REVEAL" => true,
+        "BLOCK_V2" => parsed["beacon_block"]["version"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("GLOAS")),
+        _ => false,
+    }
 }
 
 /// Which signer holds which share: the key, the signer's address, the share's number.
@@ -1002,8 +1043,20 @@ fn serve(config: &Config) -> Result<(), String> {
     std::thread::spawn(move || receive(requests, &keys, &shares, &incoming));
     let mut kept = Kept::default();
     // The device signs one request at a time, the first in the order of `rank` of those waiting.
+    // After a RANDAO reveal or a Gloas block it is kept for the proposal's next request, until
+    // that comes or for `HOLD`, and signs only votes and sync committee messages meanwhile.
+    let mut held: Option<Instant> = None;
     loop {
-        let next = queue.next();
+        let next = match held.and_then(|until| queue.next_before(until, 1)) {
+            Some(next) => next,
+            None => {
+                held = None;
+                queue.next()
+            }
+        };
+        if next.rank == 0 {
+            held = None;
+        }
         if next.request.gone() {
             // Nobody waits for it: signed, a vote would stay in the device's record, and the same
             // vote asked again by the client would be refused.
@@ -1015,6 +1068,7 @@ fn serve(config: &Config) -> Result<(), String> {
             );
             continue;
         }
+        let goes_on = proposal_goes_on(&next.kind, &next.parsed);
         let outcome = sign(
             &mut device,
             &mut kept,
@@ -1023,7 +1077,11 @@ fn serve(config: &Config) -> Result<(), String> {
             &next.key,
             &next.parsed,
         );
+        let signed = outcome.is_ok();
         reply(next.request, outcome);
+        if goes_on && signed {
+            held = Some(Instant::now() + HOLD);
+        }
     }
 }
 
@@ -1437,6 +1495,69 @@ mod tests {
         assert_eq!(queue.next().slot, 7);
         assert!(start.elapsed() >= Duration::from_millis(90));
         adding.join().unwrap();
+    }
+
+    #[test]
+    fn after_a_reveal_the_device_waits_for_the_block_and_not_for_a_proof() {
+        let queue = Arc::new(Queue::default());
+        queue.add(waiting("AGGREGATION_SLOT", 1));
+        queue.add(waiting("SYNC_COMMITTEE_SELECTION_PROOF", 2));
+        let later = queue.clone();
+        let adding = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            later.add(waiting("BLOCK_V2", 3));
+        });
+        let start = Instant::now();
+        let next = queue.next_before(start + HOLD, 1);
+        assert_eq!(next.map(|n| n.slot), Some(3));
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        adding.join().unwrap();
+        // The proofs are still there, for after the proposal.
+        assert_eq!(queue.next().slot, 1);
+        assert_eq!(queue.next().slot, 2);
+    }
+
+    #[test]
+    fn a_sync_committee_message_is_signed_while_the_block_is_awaited() {
+        let queue = Queue::default();
+        queue.add(waiting("AGGREGATION_SLOT", 1));
+        queue.add(waiting("SYNC_COMMITTEE_MESSAGE", 2));
+        let start = Instant::now();
+        let next = queue.next_before(start + HOLD, 1);
+        assert_eq!(next.map(|n| n.slot), Some(2));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn when_no_block_comes_a_proof_waits_no_longer_than_the_hold() {
+        let queue = Queue::default();
+        queue.add(waiting("AGGREGATION_SLOT", 1));
+        let start = Instant::now();
+        assert!(queue
+            .next_before(start + Duration::from_millis(100), 1)
+            .is_none());
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(90) && waited < Duration::from_secs(1),
+            "{waited:?}"
+        );
+        assert_eq!(queue.next().slot, 1);
+    }
+
+    #[test]
+    fn a_reveal_and_a_gloas_block_are_followed_by_the_rest_of_their_proposal() {
+        let block = |version: &str| json!({ "beacon_block": { "version": version } });
+        assert!(proposal_goes_on("RANDAO_REVEAL", &Value::Null));
+        assert!(proposal_goes_on("BLOCK_V2", &block("GLOAS")));
+        assert!(proposal_goes_on("BLOCK_V2", &block("gloas")));
+        // Before Gloas a block ends its proposal, and an envelope always does.
+        assert!(!proposal_goes_on("BLOCK_V2", &block("FULU")));
+        assert!(!proposal_goes_on("BLOCK_V2", &Value::Null));
+        assert!(!proposal_goes_on(
+            "EXECUTION_PAYLOAD_ENVELOPE",
+            &Value::Null
+        ));
+        assert!(!proposal_goes_on("AGGREGATION_SLOT", &Value::Null));
     }
 
     #[test]
