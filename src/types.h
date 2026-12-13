@@ -24,9 +24,13 @@ typedef enum {
     START_KEY = 0x35,
     EXPORT_RECORD = 0x36,
     IMPORT_RECORD = 0x37,
+    SIGN_PAYLOAD_ATTESTATION = 0x38,
+    SIGN_ENVELOPE = 0x39,
+    SIGN_PREFERENCES = 0x3A,
 #ifdef TEST_BUILD
     TEST_IMPORT_MARK = 0x24,
     TEST_RESET = 0x25,
     TEST_SIGN_WITH_SHARE = 0x26,
+    TEST_SIGN_ENVELOPE = 0x3F,
 #endif
 } command_e;

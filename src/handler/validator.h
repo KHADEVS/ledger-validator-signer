@@ -27,6 +27,17 @@ int handler_sign_exit(const uint8_t *data);
 int handler_set_fee(const uint8_t *data);
 int handler_sign_registration(const uint8_t *data);
 
+/* Gloas. beacon_block_root 32 | slot 8 | payload_present 1 | blob_data_available 1 */
+#define PAYLOAD_ATTESTATION_SIZE 42
+/* roots of the payload and of the execution requests 64 | builder_index 8 | beacon_block_root 32 |
+ * parent_beacon_block_root 32 */
+#define ENVELOPE_SIZE 136
+/* dependent_root 32 | proposal_slot 8 | validator_index 8 | fee recipient 20 | gas limit 8 */
+#define PREFERENCES_SIZE 76
+int handler_sign_payload_attestation(const uint8_t *data);
+int handler_sign_envelope(const uint8_t *data);
+int handler_sign_preferences(const uint8_t *data);
+
 /* slot 1 | share 1 | group key 48 | source 8 | target 8 | block slot 8 | flags 1 | sender key 65 | nonce 12 | share 32 | tag 16 */
 #define IMPORT_HEADER 75
 #define IMPORT_SIZE   (IMPORT_HEADER + 65 + 12 + 32 + 16)
@@ -48,4 +59,5 @@ int handler_import_record(const uint8_t *data);
 #ifdef TEST_BUILD
 int handler_import_mark(const uint8_t *data);
 int handler_reset(void);
+int handler_test_sign_envelope(const uint8_t *data);
 #endif

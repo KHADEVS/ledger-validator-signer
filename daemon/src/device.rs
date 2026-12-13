@@ -30,6 +30,11 @@ pub const BITS: u8 = 0x2D;
 pub const END: u8 = 0x2E;
 pub const EXIT: u8 = 0x30;
 pub const REGISTRATION: u8 = 0x32;
+pub const PAYLOAD_ATTESTATION: u8 = 0x38;
+pub const ENVELOPE: u8 = 0x39;
+pub const PREFERENCES: u8 = 0x3A;
+/// The app refuses the duty as written: here, an envelope of another builder's payload.
+pub const BAD_DUTY: u16 = 0xB105;
 
 /// The name the OS of the device gives the app.
 const APP: &str = "ETH Validator";

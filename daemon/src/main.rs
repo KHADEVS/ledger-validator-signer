@@ -11,6 +11,7 @@
 
 mod combine;
 mod device;
+mod ssz;
 mod usb;
 
 use device::Device;
@@ -24,6 +25,9 @@ const FIRST_SLOT: u32 = 32;
 const SLOTS: u32 = 4;
 /// An exit waits for a press on each device.
 const WAIT: Duration = Duration::from_secs(150);
+/// The largest request read. Since Gloas an envelope carries a whole execution payload: a block's
+/// transactions can run to megabytes, and twice that written in hex.
+const BODY_LIMIT: u64 = 64 << 20;
 /// Capella's fork version on the networks the device shows by name: Mainnet, Hoodi and Sepolia,
 /// by genesis_validators_root.
 const CAPELLA: [(&str, [u8; 4]); 3] = [
@@ -40,6 +44,29 @@ const CAPELLA: [(&str, [u8; 4]); 3] = [
         [0x90, 0x00, 0x00, 0x72],
     ),
 ];
+/// Electra's, Fulu's and Gloas's fork versions on the same networks.
+const SINCE_ELECTRA: [(&str, [[u8; 4]; 3]); 3] = [
+    (
+        "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+        [[0x05, 0, 0, 0], [0x06, 0, 0, 0], [0x07, 0, 0, 0]],
+    ),
+    (
+        "212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
+        [
+            [0x60, 0x00, 0x09, 0x10],
+            [0x70, 0x00, 0x09, 0x10],
+            [0x80, 0x00, 0x09, 0x10],
+        ],
+    ),
+    (
+        "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078",
+        [
+            [0x90, 0x00, 0x00, 0x74],
+            [0x90, 0x00, 0x00, 0x75],
+            [0x90, 0x00, 0x00, 0x76],
+        ],
+    ),
+];
 
 struct Config {
     /// `usb`, or the address of the emulator's port.
@@ -50,6 +77,8 @@ struct Config {
     genesis: Option<([u8; 4], [u8; 32])>,
     /// Capella's fork version, for exits on a network that is not one of the three known ones.
     capella: Option<[u8; 4]>,
+    /// Gloas's fork version on such a network, for the aggregates that name no fork.
+    gloas: Option<[u8; 4]>,
     /// Addresses of the daemons that each hold a share. With them, this one holds no device.
     combine: Vec<String>,
     threshold: usize,
@@ -103,6 +132,35 @@ fn number(v: &Value, what: &str) -> Res<u64> {
 
 fn le(v: &Value, what: &str) -> Res<[u8; 8]> {
     Ok(number(v, what)?.to_le_bytes())
+}
+
+fn boolean(v: &Value, what: &str) -> Res<u8> {
+    match v {
+        Value::Bool(b) => Ok(u8::from(*b)),
+        Value::String(s) if s == "true" || s == "false" => Ok(u8::from(s == "true")),
+        _ => bad(format!("{what}: not a boolean")),
+    }
+}
+
+/// The request's own fields: inside `data` when the API wraps them with the fork's name.
+fn unwrapped(outer: &Value) -> &Value {
+    if outer["data"].is_null() {
+        outer
+    } else {
+        &outer["data"]
+    }
+}
+
+/// The duties that Gloas added. A later fork may change what they hold, so a fork this daemon does
+/// not know is refused, as for an aggregate.
+fn gloas_only(outer: &Value, what: &str) -> Res<()> {
+    match outer["version"].as_str() {
+        None => Ok(()),
+        Some(v) if v.eq_ignore_ascii_case("GLOAS") => Ok(()),
+        Some(v) => bad(format!(
+            "{what}.version: {v} is not a fork this signer knows"
+        )),
+    }
 }
 
 /// key | fork version at `epoch` | genesis_validators_root
@@ -161,6 +219,7 @@ fn ask(device: &mut Device, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
         Ok((_, device::UNREADABLE)) => Err(Device(
             "the device can't read the record of this key: it signs no vote and no block".into(),
         )),
+        Ok((_, device::BAD_DUTY)) => bad("the device refuses the duty as written"),
         Ok((_, status)) => Err(Device(format!("the device answered {status:04X}"))),
         Err(e) => Err(Device(e.to_string())),
     }
@@ -185,13 +244,23 @@ fn exit_version(config: &Config, root: &[u8; 32]) -> Res<[u8; 4]> {
 /// How the device lays out and hashes an aggregate: 0 before Electra, 1 from Electra, 3 from
 /// Gloas. The layout of an attestation changed in Electra, and its hashing in Gloas. Lodestar
 /// names the fork in the request in capitals, Nimbus in small letters. Lighthouse names none: its
-/// aggregate is read by its shape, and only Electra's layout has `committee_bits`. Nothing in that
-/// shape tells Gloas from Electra, so an aggregate that names no fork is hashed Electra's way.
+/// aggregate is read by its shape, and only the layout since Electra has `committee_bits`. Nothing
+/// in that shape tells Gloas from Electra: the fork version the aggregate is signed under does,
+/// see `since_electra`.
 /// A fork this daemon does not know is refused: hashed another fork's way, the aggregate would get
 /// a signature the chain rejects, and not every client sends the signing root to check it against.
-fn aggregate_kind(version: Option<&str>, aggregate: &Value) -> Res<u8> {
+fn aggregate_kind(
+    config: &Config,
+    version: Option<&str>,
+    aggregate: &Value,
+    fork: [u8; 4],
+    network: &[u8],
+) -> Res<u8> {
     let Some(version) = version else {
-        return Ok(u8::from(!aggregate["committee_bits"].is_null()));
+        if aggregate["committee_bits"].is_null() {
+            return Ok(0);
+        }
+        return since_electra(config, fork, network);
     };
     match version.to_ascii_uppercase().as_str() {
         "GLOAS" => Ok(3),
@@ -201,6 +270,31 @@ fn aggregate_kind(version: Option<&str>, aggregate: &Value) -> Res<u8> {
             "aggregate_and_proof.version: {version} is not a fork this signer knows"
         )),
     }
+}
+
+/// The layout of an aggregate that names no fork and has the shape of Electra's: Electra's, or
+/// Gloas's when it is signed under Gloas's fork version. On the three networks the device shows by
+/// name the versions are known, and a version that is none of Electra's, Fulu's and Gloas's is
+/// refused. On another network Gloas's version is given with --gloas-fork-version; without it,
+/// such an aggregate is hashed Electra's way.
+fn since_electra(config: &Config, fork: [u8; 4], network: &[u8]) -> Res<u8> {
+    let network = hex::encode(network);
+    if let Some((_, [electra, fulu, gloas])) =
+        SINCE_ELECTRA.iter().find(|(known, _)| *known == network)
+    {
+        return if fork == *gloas {
+            Ok(3)
+        } else if fork == *electra || fork == *fulu {
+            Ok(1)
+        } else {
+            bad(format!(
+                "an aggregate that names no fork, under fork version 0x{}: \
+                 not a fork this signer knows on this network",
+                hex::encode(fork)
+            ))
+        };
+    }
+    Ok(if config.gloas == Some(fork) { 3 } else { 1 })
 }
 
 fn sign(
@@ -278,15 +372,18 @@ fn sign(
         }
         "AGGREGATE_AND_PROOF" | "AGGREGATE_AND_PROOF_V2" => {
             let outer = &r["aggregate_and_proof"];
-            let m = if outer["data"].is_null() {
-                outer
-            } else {
-                &outer["data"]
-            };
+            let m = unwrapped(outer);
             let aggregate = &m["aggregate"];
-            let kind = aggregate_kind(outer["version"].as_str(), aggregate)?;
             let bits = bytes(&aggregate["aggregation_bits"], "aggregation_bits")?;
             let mut start = header(key, r, number(&aggregate["data"]["slot"], "slot")? / 32)?;
+            let fork = [start[4], start[5], start[6], start[7]];
+            let kind = aggregate_kind(
+                config,
+                outer["version"].as_str(),
+                aggregate,
+                fork,
+                &start[8..40],
+            )?;
             start.push(kind);
             start.extend(le(&m["aggregator_index"], "aggregator_index")?);
             start.extend(attestation_data(&aggregate["data"])?);
@@ -336,6 +433,55 @@ fn sign(
             duty.extend(le(&m["timestamp"], "timestamp")?);
             ask(device, device::REGISTRATION, &duty)
         }
+        // Gloas: a vote of the payload timeliness committee.
+        "PAYLOAD_ATTESTATION_MESSAGE" => {
+            let outer = &r["payload_attestation_message"];
+            gloas_only(outer, "payload_attestation_message")?;
+            let m = unwrapped(outer);
+            let mut duty = header(key, r, number(&m["slot"], "slot")? / 32)?;
+            duty.extend(sized::<32>(&m["beacon_block_root"], "beacon_block_root")?);
+            duty.extend(le(&m["slot"], "slot")?);
+            duty.push(boolean(&m["payload_present"], "payload_present")?);
+            duty.push(boolean(&m["blob_data_available"], "blob_data_available")?);
+            ask(device, device::PAYLOAD_ATTESTATION, &duty)
+        }
+        // Gloas: the envelope of a payload the validator built itself. The device takes the
+        // payload and the execution requests as their roots, as it takes a block's body.
+        "EXECUTION_PAYLOAD_ENVELOPE" => {
+            let outer = &r["execution_payload_envelope"];
+            gloas_only(outer, "execution_payload_envelope")?;
+            let e = unwrapped(outer);
+            if number(&e["builder_index"], "builder_index")? != u64::MAX {
+                return bad("builder_index: a validator signs only a payload it built itself");
+            }
+            let payload = &e["payload"];
+            let slot = number(&payload["slot_number"], "slot_number")?;
+            let mut duty = header(key, r, slot / 32)?;
+            duty.extend(ssz::payload_root(payload)?);
+            duty.extend(ssz::requests_root(&e["execution_requests"])?);
+            duty.extend(le(&e["builder_index"], "builder_index")?);
+            duty.extend(sized::<32>(&e["beacon_block_root"], "beacon_block_root")?);
+            duty.extend(sized::<32>(
+                &e["parent_beacon_block_root"],
+                "parent_beacon_block_root",
+            )?);
+            ask(device, device::ENVELOPE, &duty)
+        }
+        // Gloas: a proposer's fee recipient and gas limit for a slot, for builders. The device
+        // signs them only as it approved them.
+        "PROPOSER_PREFERENCES" => {
+            let outer = &r["proposer_preferences"];
+            gloas_only(outer, "proposer_preferences")?;
+            let p = unwrapped(outer);
+            let slot = &p["proposal_slot"];
+            let mut duty = header(key, r, number(slot, "proposal_slot")? / 32)?;
+            duty.extend(sized::<32>(&p["dependent_root"], "dependent_root")?);
+            duty.extend(le(slot, "proposal_slot")?);
+            duty.extend(le(&p["validator_index"], "validator_index")?);
+            duty.extend(sized::<20>(&p["fee_recipient"], "fee_recipient")?);
+            duty.extend(le(&p["target_gas_limit"], "target_gas_limit")?);
+            ask(device, device::PREFERENCES, &duty)
+        }
         other => bad(format!("{other}: not signed by this device")),
     }
 }
@@ -362,9 +508,15 @@ fn answer(
     let mut body = String::new();
     let outcome = request
         .as_reader()
-        .take(1 << 20)
+        .take(BODY_LIMIT + 1)
         .read_to_string(&mut body)
         .map_err(|_| Bad("unreadable body".into()))
+        .and_then(|read| {
+            if read as u64 > BODY_LIMIT {
+                return bad(format!("a body of more than {} MiB", BODY_LIMIT >> 20));
+            }
+            Ok(())
+        })
         .and_then(|_| {
             serde_json::from_str::<Value>(&body).map_err(|e| Bad(format!("not JSON: {e}")))
         })
@@ -636,6 +788,7 @@ fn arguments() -> Result<Config, String> {
         keys: 1,
         genesis: None,
         capella: None,
+        gloas: None,
         combine: Vec::new(),
         threshold: 2,
     };
@@ -675,11 +828,38 @@ fn arguments() -> Result<Config, String> {
             "--capella-fork-version" => {
                 config.capella = Some(<[u8; 4]>::try_from(fixed(4)?).expect("4 bytes"))
             }
+            "--gloas-fork-version" => {
+                config.gloas = Some(<[u8; 4]>::try_from(fixed(4)?).expect("4 bytes"))
+            }
             _ => return Err(format!("{name}: unknown option")),
         }
     }
     config.genesis = version.zip(root);
     Ok(config)
+}
+
+/// For the tests: the roots this daemon gives the device for a Gloas payload envelope, so that
+/// they can be checked against the consensus-specs vectors. FILE holds a JSON list of
+/// `{"ExecutionPayload": ...}` and `{"ExecutionRequests": ...}`; each root is printed on a line.
+fn ssz_roots(file: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let list: Value = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+    for item in list
+        .as_array()
+        .ok_or(format!("{file}: a JSON list is expected"))?
+    {
+        let root = if !item["ExecutionPayload"].is_null() {
+            ssz::payload_root(&item["ExecutionPayload"])
+        } else {
+            ssz::requests_root(&item["ExecutionRequests"])
+        };
+        match root {
+            Ok(root) => println!("0x{}", hex::encode(root)),
+            Err(Bad(why)) => println!("refused: {why}"),
+            Err(_) => println!("refused"),
+        }
+    }
+    Ok(())
 }
 
 fn main() {
@@ -690,6 +870,14 @@ fn main() {
             serve_combined(&config)
         }
     };
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--ssz-roots" {
+        if let Err(why) = ssz_roots(&args[2]) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(why) = arguments().and_then(run) {
         eprintln!("{why}");
         std::process::exit(1);
@@ -707,9 +895,14 @@ mod tests {
             keys: 0,
             genesis: None,
             capella,
+            gloas: None,
             combine: Vec::new(),
             threshold: 2,
         }
+    }
+
+    fn root(hex_root: &str) -> [u8; 32] {
+        hex::decode(hex_root).unwrap().try_into().unwrap()
     }
 
     #[test]
@@ -730,21 +923,31 @@ mod tests {
         );
     }
 
+    fn electra_shape() -> Value {
+        json!({ "aggregation_bits": "0x01", "committee_bits": "0x0100000000000000" })
+    }
+
+    /// An aggregate signed on Hoodi under Fulu's fork version.
+    fn on_hoodi_at_fulu(version: Option<&str>, aggregate: &Value) -> Res<u8> {
+        let (network, [_, fulu, _]) = SINCE_ELECTRA[1];
+        aggregate_kind(&config(None), version, aggregate, fulu, &root(network))
+    }
+
     #[test]
     fn an_aggregate_that_names_no_fork_is_read_by_its_shape() {
-        let electra = json!({ "aggregation_bits": "0x01", "committee_bits": "0x0100000000000000" });
+        let electra = electra_shape();
         let before = json!({ "aggregation_bits": "0x01" });
-        assert_eq!(aggregate_kind(None, &electra).ok(), Some(1));
-        assert_eq!(aggregate_kind(None, &before).ok(), Some(0));
+        assert_eq!(on_hoodi_at_fulu(None, &electra).ok(), Some(1));
+        assert_eq!(on_hoodi_at_fulu(None, &before).ok(), Some(0));
         // A named fork is believed, whatever the shape.
-        assert_eq!(aggregate_kind(Some("FULU"), &electra).ok(), Some(1));
-        assert_eq!(aggregate_kind(Some("GLOAS"), &electra).ok(), Some(3));
-        assert_eq!(aggregate_kind(Some("DENEB"), &before).ok(), Some(0));
+        assert_eq!(on_hoodi_at_fulu(Some("FULU"), &electra).ok(), Some(1));
+        assert_eq!(on_hoodi_at_fulu(Some("GLOAS"), &electra).ok(), Some(3));
+        assert_eq!(on_hoodi_at_fulu(Some("DENEB"), &before).ok(), Some(0));
     }
 
     #[test]
     fn a_fork_is_known_by_its_name_in_capitals_or_in_small_letters() {
-        let electra = json!({ "aggregation_bits": "0x01", "committee_bits": "0x0100000000000000" });
+        let electra = electra_shape();
         // On a Fulu network, Nimbus's validator client writes "electra" and Lodestar's "FULU".
         for (name, kind) in [
             ("electra", 1),
@@ -754,7 +957,7 @@ mod tests {
             ("phase0", 0),
         ] {
             assert_eq!(
-                aggregate_kind(Some(name), &electra).ok(),
+                on_hoodi_at_fulu(Some(name), &electra).ok(),
                 Some(kind),
                 "{name}"
             );
@@ -762,10 +965,45 @@ mod tests {
         // An unknown name is refused, not hashed the way of the forks before Electra.
         for name in ["", "heze", "ELECTRA ", "electra2"] {
             assert!(
-                matches!(aggregate_kind(Some(name), &electra), Err(Bad(_))),
+                matches!(on_hoodi_at_fulu(Some(name), &electra), Err(Bad(_))),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn an_aggregate_that_names_no_fork_is_hashed_gloas_s_way_under_gloas_s_version() {
+        // Lighthouse's validator client names no fork, and its aggregates keep Electra's shape in
+        // Gloas: only the fork version they are signed under tells the two apart.
+        let electra = electra_shape();
+        for (network, [electra_version, fulu, gloas]) in SINCE_ELECTRA {
+            let network = root(network);
+            let kind =
+                |config: &Config, fork| aggregate_kind(config, None, &electra, fork, &network);
+            assert_eq!(kind(&config(None), electra_version).ok(), Some(1));
+            assert_eq!(kind(&config(None), fulu).ok(), Some(1));
+            assert_eq!(kind(&config(None), gloas).ok(), Some(3));
+            // A version that is none of the three is refused: Deneb's on mainnet, an unknown one.
+            for other in [[0x04, 0, 0, 0], [0x08, 0, 0, 0], [9; 4]] {
+                assert!(
+                    matches!(kind(&config(None), other), Err(Bad(_))),
+                    "{other:?}"
+                );
+            }
+            // The option is for the other networks: here it changes nothing.
+            let mut told = config(None);
+            told.gloas = Some(fulu);
+            assert_eq!(kind(&told, fulu).ok(), Some(1));
+            assert_eq!(kind(&told, gloas).ok(), Some(3));
+        }
+        // Another network: Gloas's version comes from the option, any other version is Electra's way.
+        let devnet = [7; 32];
+        let kind = |config: &Config, fork| aggregate_kind(config, None, &electra, fork, &devnet);
+        assert_eq!(kind(&config(None), [1, 2, 3, 4]).ok(), Some(1));
+        let mut told = config(None);
+        told.gloas = Some([1, 2, 3, 4]);
+        assert_eq!(kind(&told, [1, 2, 3, 4]).ok(), Some(3));
+        assert_eq!(kind(&told, [1, 2, 3, 5]).ok(), Some(1));
     }
 
     #[test]

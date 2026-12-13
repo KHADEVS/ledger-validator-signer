@@ -89,6 +89,20 @@ int apdu_dispatcher(const command_t *cmd) {
             return size_is(cmd, DUTY_HEADER + 36) ? handler_sign_registration(cmd->data)
                                                   : io_send_sw(SW_WRONG_DATA_LENGTH);
 
+        case SIGN_PAYLOAD_ATTESTATION:
+            return size_is(cmd, DUTY_HEADER + PAYLOAD_ATTESTATION_SIZE)
+                       ? handler_sign_payload_attestation(cmd->data)
+                       : io_send_sw(SW_WRONG_DATA_LENGTH);
+
+        case SIGN_ENVELOPE:
+            return size_is(cmd, DUTY_HEADER + ENVELOPE_SIZE) ? handler_sign_envelope(cmd->data)
+                                                             : io_send_sw(SW_WRONG_DATA_LENGTH);
+
+        case SIGN_PREFERENCES:
+            return size_is(cmd, DUTY_HEADER + PREFERENCES_SIZE)
+                       ? handler_sign_preferences(cmd->data)
+                       : io_send_sw(SW_WRONG_DATA_LENGTH);
+
         case GET_IMPORT_KEY:
             return size_is(cmd, 0) ? handler_get_import_key() : io_send_sw(SW_WRONG_DATA_LENGTH);
 
@@ -120,6 +134,11 @@ int apdu_dispatcher(const command_t *cmd) {
         case TEST_SIGN_WITH_SHARE:
             return size_is(cmd, 32 + DUTY_HEADER + ATTESTATION_SIZE)
                        ? handler_sign_attestation(cmd->data + 32, cmd->data)
+                       : io_send_sw(SW_WRONG_DATA_LENGTH);
+
+        case TEST_SIGN_ENVELOPE:
+            return size_is(cmd, DUTY_HEADER + ENVELOPE_SIZE)
+                       ? handler_test_sign_envelope(cmd->data)
                        : io_send_sw(SW_WRONG_DATA_LENGTH);
 #endif
 

@@ -5,6 +5,8 @@ With --release, checks instead that a release build has no test command.
 - remote-signing API examples, every duty that has a published signingRoot: the signature must verify against it;
 - aggregates of every size, checked against a signing root computed here;
 - exits (a press each time) and builder registrations (only for the approved fee recipient);
+- Gloas: payload timeliness votes, the envelope of a payload the validator built itself (and no
+  other builder's), and a proposer's preferences (only for the approved fee recipient and gas limit);
 - EIP-3076 interchange tests, minimal strategy: every accept and refuse must match;
 - 2-of-3 threshold: two partial signatures give the group's signature;
 - several keys in turn: each signs with its own key, also once the keys are kept in memory;
@@ -17,7 +19,8 @@ With --release, checks instead that a release build has no test command.
 - a key derived on the device, across an update that empties the app: it signs nothing until a
   press starts it, the export of its record stops it, and only its own export starts it again;
 - the daemon: the same API examples over HTTP, with the device behind it; an exit is signed with
-  Capella's fork version (EIP-7044), whatever fork the request carries.
+  Capella's fork version (EIP-7044), whatever fork the request carries; an aggregate that names no
+  fork, as Lighthouse sends it, is hashed Gloas's way under Gloas's fork version, Electra's before.
 
 Environment: APP (the .elf), SPECULOS (the command), DATA (see fetch.sh), WORK (a scratch folder),
 DAEMON (the daemon's binary; without it, the daemon is not tested), STOP_AT_FIRST_FAILURE (any
@@ -62,6 +65,8 @@ AGGREGATION_SLOT, RANDAO, SYNC_MESSAGE, SYNC_SELECTION = 0x27, 0x28, 0x29, 0x2A
 BEGIN, BITS, END, EXIT, SET_FEE, REGISTRATION = 0x2C, 0x2D, 0x2E, 0x30, 0x31, 0x32
 GET_IMPORT_KEY, IMPORT_SHARE, BAD_IMPORT = 0x33, 0x34, 0xB107
 START, EXPORT, RECORD, NOT_STARTED, STOPPED, UNREADABLE = 0x35, 0x36, 0x37, 0xB108, 0xB109, 0xB10A
+PAYLOAD_ATTESTATION, ENVELOPE, PREFERENCES, TEST_ENVELOPE = 0x38, 0x39, 0x3A, 0x3F
+SELF_BUILD = 2**64 - 1  # BUILDER_INDEX_SELF_BUILD: the proposer built the payload itself
 PAGE = 512  # a flash page of the Nano S Plus
 # A recovery phrase that is not the emulator's own: the test phrase of BIP-39.
 OTHER_PHRASE = "abandon " * 11 + "about"
@@ -311,6 +316,25 @@ def registration_root(fee, gas, timestamp, pubkey, genesis_version):
     return sha(message, domain(b"\0\0\0\1", genesis_version, bytes(32)))
 
 
+def ptc_root(block, slot, present, available, version, root):
+    """Gloas: PayloadAttestationData, under DOMAIN_PTC_ATTESTER."""
+    message = merkle([block, pad(le(slot)), pad(bytes([present])), pad(bytes([available]))], 4)
+    return sha(message, domain(b"\x0c\0\0\0", version, root))
+
+
+def envelope_root(payload, requests, builder, block, parent, version, root):
+    """Gloas: ExecutionPayloadEnvelope, under DOMAIN_BEACON_BUILDER. A progressive container of five
+    fields, all active; the payload and the execution requests are given as their roots."""
+    message = sha(progressive([payload, requests, pad(le(builder)), block, parent]), pad(b"\x1f"))
+    return sha(message, domain(b"\x0b\0\0\0", version, root))
+
+
+def preferences_root(dependent, slot, index, fee, gas, version, root):
+    """Gloas: ProposerPreferences, under DOMAIN_PROPOSER_PREFERENCES."""
+    message = merkle([dependent, pad(le(slot)), pad(le(index)), pad(fee), pad(le(gas))], 8)
+    return sha(message, domain(b"\x0d\0\0\0", version, root))
+
+
 # --- the duties ------------------------------------------------------------------------------------
 
 def send_aggregate(emu, key, version, root, kind, index, body, bits, committee_bits, sig, proof):
@@ -494,6 +518,56 @@ def test_registration(emu):
           emu.send(REGISTRATION, header(key, genesis, root) + fee + le(gas + 1) + le(stamp))[1] == SETTING)
     check("another network is refused",
           emu.send(REGISTRATION, header(key, genesis, secrets.token_bytes(32)) + fee + le(gas) + le(stamp))[1] == NOT_ENABLED)
+
+
+def test_gloas(emu):
+    """The duties Gloas added: a vote of the payload timeliness committee, the envelope of a payload
+    the validator built itself, and a proposer's preferences, for the approved fee recipient only."""
+    root, version = secrets.token_bytes(32), secrets.token_bytes(4)
+    assert emu.send(RESET)[1] == 0x9000 and emu.enable(root)[0] == 0x9000
+    key, pk = 5, emu.pubkey(5)
+    block, slot = secrets.token_bytes(32), 123456
+    for present, available in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        duty = header(key, version, root) + block + le(slot) + bytes([present, available])
+        for turn in ("", " again"):
+            sig, sw = emu.send(PAYLOAD_ATTESTATION, duty)
+            check(f"a payload timeliness vote, payload_present {present} and blob_data_available {available}, "
+                  f"is signed{turn}: nothing in it can be slashed",
+                  sw == 0x9000 and bls.Verify(pk, ptc_root(block, slot, present, available, version, root), sig), hex(sw))
+    for flags in (b"\2\0", b"\0\2", b"\xff\1"):
+        check(f"a payload timeliness vote whose booleans are {flags.hex()} is refused",
+              emu.send(PAYLOAD_ATTESTATION, header(key, version, root) + block + le(slot) + flags)[1] == BAD_DUTY)
+    check("a payload timeliness vote one byte short is refused",
+          emu.send(PAYLOAD_ATTESTATION, header(key, version, root) + block + le(slot) + b"\1")[1] == BAD_LENGTH)
+
+    payload, requests, parent = (secrets.token_bytes(32) for _ in range(3))
+    fields = payload + requests + le(SELF_BUILD) + block + parent
+    sig, sw = emu.send(ENVELOPE, header(key, version, root) + fields)
+    expected = envelope_root(payload, requests, SELF_BUILD, block, parent, version, root)
+    check("the envelope of a payload the validator built itself is signed", sw == 0x9000 and bls.Verify(pk, expected, sig), hex(sw))
+    message = sha(progressive([payload, requests, pad(le(SELF_BUILD)), block, parent]), pad(b"\x1f"))
+    check("the same envelope under a block's domain does not verify",
+          not bls.Verify(pk, sha(message, domain(b"\0\0\0\0", version, root)), sig))
+    for builder in (0, 1, 2**63, SELF_BUILD - 1):
+        other = payload + requests + le(builder) + block + parent
+        check(f"the envelope of builder {builder} is refused",
+              emu.send(ENVELOPE, header(key, version, root) + other)[1] == BAD_DUTY)
+    check("an envelope for a network that is not enabled is refused",
+          emu.send(ENVELOPE, header(key, version, secrets.token_bytes(32)) + fields)[1] == NOT_ENABLED)
+
+    fee, gas, dependent, proposal, index = secrets.token_bytes(20), 60_000_000, secrets.token_bytes(32), 777, 4242
+    asked = header(key, version, root) + dependent + le(proposal) + le(index)
+    emu.write(SET_FEE, fee + le(gas))
+    emu.choose("Approve")
+    assert emu.answer()[1] == 0x9000
+    sig, sw = emu.send(PREFERENCES, asked + fee + le(gas))
+    expected = preferences_root(dependent, proposal, index, fee, gas, version, root)
+    check("a proposer's preferences for the approved fee recipient and gas limit are signed",
+          sw == 0x9000 and bls.Verify(pk, expected, sig), hex(sw))
+    check("preferences with another fee recipient are refused", emu.send(PREFERENCES, asked + secrets.token_bytes(20) + le(gas))[1] == SETTING)
+    check("preferences with another gas limit are refused", emu.send(PREFERENCES, asked + fee + le(gas + 1))[1] == SETTING)
+    check("preferences for a network that is not enabled are refused",
+          emu.send(PREFERENCES, header(key, version, secrets.token_bytes(32)) + asked[40:] + fee + le(gas))[1] == NOT_ENABLED)
 
 
 def test_before_approval():
@@ -1255,6 +1329,11 @@ def test_daemon():
     fee, gas, stamp = unhex(r["fee_recipient"]), int(r["gas_limit"]), int(r["timestamp"])
     published = unhex(examples["VALIDATOR_REGISTRATION"]["value"]["signingRoot"])
     genesis = next(x for x in (bytes(4), b"\0\0\0\1") if registration_root(fee, gas, stamp, unhex(r["pubkey"]), x) == published)
+    # The device approves one fee recipient and one gas limit for both: those of Gloas's example of a
+    # proposer's preferences, which has the registration's recipient.
+    preferences = examples["PROPOSER_PREFERENCES (GLOAS)"]["value"]["proposer_preferences"]["data"]
+    assert unhex(preferences["fee_recipient"]) == fee
+    gas = int(preferences["target_gas_limit"])
 
     emu = Emulator()
     assert emu.enable(root)[0] == 0x9000
@@ -1293,8 +1372,19 @@ def test_daemon():
             header_only = v["type"] not in ("BLOCK", "BLOCK_V2") or "block_header" in v.get("beacon_block", {})
             signable = "fork_info" in v and expected is not None and header_only
             if v["type"] == "VALIDATOR_REGISTRATION":
-                v["validator_registration"] = dict(r, pubkey=key)
+                v["validator_registration"] = dict(r, pubkey=key, gas_limit=str(gas))
                 expected, signable = registration_root(fee, gas, stamp, pk, genesis), True
+            elif v["type"] == "PAYLOAD_ATTESTATION_MESSAGE":
+                m = v["payload_attestation_message"]["data"]
+                version = version_of(v["fork_info"]["fork"], int(m["slot"]) // 32)
+                expected, signable = ptc_root(unhex(m["beacon_block_root"]), m["slot"], m["payload_present"],
+                                              m["blob_data_available"], version, root), True
+            elif v["type"] == "PROPOSER_PREFERENCES":
+                m = v["proposer_preferences"]["data"]
+                version = version_of(v["fork_info"]["fork"], int(m["proposal_slot"]) // 32)
+                expected = preferences_root(unhex(m["dependent_root"]), m["proposal_slot"], m["validator_index"],
+                                            unhex(m["fee_recipient"]), m["target_gas_limit"], version, root)
+                signable = True
             target = f"{url}/api/v1/eth2/sign/{key}"
             if v["type"] == "VOLUNTARY_EXIT":
                 answer = []
@@ -1312,7 +1402,54 @@ def test_daemon():
             ok = status == 200 and bls.Verify(pk, expected, unhex(json.loads(body)["signature"]))
             check(f"daemon: {name}", ok, "" if ok else f"{status} {body[:80]}")
             signed += ok
-        check("daemon: examples signed", signed >= 23, f"{signed} examples")
+        check("daemon: examples signed", signed >= 25, f"{signed} examples")
+        # The example of an envelope is another builder's: built by the proposer, it is signed. The
+        # payload and the requests are hashed by the daemon, and the envelope here from their roots.
+        v = examples["EXECUTION_PAYLOAD_ENVELOPE (GLOAS)"]["value"]
+        e = dict(v["execution_payload_envelope"]["data"], builder_index=str(SELF_BUILD))
+        own = dict(v, execution_payload_envelope={"version": "GLOAS", "data": e})
+        with open(f"{WORK}/envelope.json", "w") as out:
+            json.dump([{"ExecutionPayload": e["payload"]}, {"ExecutionRequests": e["execution_requests"]}], out)
+        payload, requests = (unhex(line) for line in subprocess.run(
+            [exe, "--ssz-roots", f"{WORK}/envelope.json"], capture_output=True, text=True, check=True).stdout.split())
+        version = version_of(v["fork_info"]["fork"], int(e["payload"]["slot_number"]) // 32)
+        expected = envelope_root(payload, requests, SELF_BUILD, unhex(e["beacon_block_root"]),
+                                 unhex(e["parent_beacon_block_root"]), version, root)
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[0]}", own, "application/json")
+        ok = status == 200 and bls.Verify(unhex(keys[0]), expected, unhex(json.loads(body)["signature"]))
+        check("daemon: the example's envelope, built by the proposer, is signed", ok, "" if ok else f"{status} {body[:80]}")
+        # A full block's transactions run to megabytes: here 1 MiB, 2 MiB written in hex, more than
+        # the 1 MiB of request the daemon once read.
+        heavy = dict(e, payload=dict(e["payload"], transactions=["0x" + secrets.token_hex(65536) for _ in range(16)]))
+        with open(f"{WORK}/heavy.json", "w") as out:
+            json.dump([{"ExecutionPayload": heavy["payload"]}], out)
+        heavy_root = unhex(subprocess.run([exe, "--ssz-roots", f"{WORK}/heavy.json"], capture_output=True, text=True,
+                                          check=True).stdout.strip())
+        expected = envelope_root(heavy_root, requests, SELF_BUILD, unhex(e["beacon_block_root"]),
+                                 unhex(e["parent_beacon_block_root"]), version, root)
+        big = dict(own, execution_payload_envelope={"version": "GLOAS", "data": heavy})
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[0]}", big, "application/json")
+        ok = status == 200 and bls.Verify(unhex(keys[0]), expected, unhex(json.loads(body)["signature"]))
+        check(f"daemon: an envelope of {len(json.dumps(big)) >> 20} MiB is signed", ok, "" if ok else f"{status} {body[:80]}")
+        later = dict(own, execution_payload_envelope={"version": "HEZE", "data": e})
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[0]}", later, "application/json")
+        check("daemon: an envelope under a fork's name the daemon does not know is 400", status == 400, f"{status} {body[:80]}")
+        v = examples["PAYLOAD_ATTESTATION_MESSAGE (GLOAS)"]["value"]
+        bare = dict(v, payload_attestation_message=v["payload_attestation_message"]["data"])
+        m = bare["payload_attestation_message"]
+        expected = ptc_root(unhex(m["beacon_block_root"]), m["slot"], m["payload_present"], m["blob_data_available"],
+                            version_of(v["fork_info"]["fork"], int(m["slot"]) // 32), root)
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[1]}", bare, "application/json")
+        ok = status == 200 and bls.Verify(unhex(keys[1]), expected, unhex(json.loads(body)["signature"]))
+        check("daemon: a payload timeliness vote that names no fork is signed", ok, "" if ok else f"{status} {body[:80]}")
+        flags = dict(m, payload_present="yes")
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[1]}", dict(bare, payload_attestation_message=flags))
+        check("daemon: a payload timeliness vote whose boolean is not one is 400", status == 400, f"{status} {body[:80]}")
+        v = examples["PROPOSER_PREFERENCES (GLOAS)"]["value"]
+        p = v["proposer_preferences"]["data"]
+        other = dict(v, proposer_preferences={"version": "GLOAS", "data": dict(p, target_gas_limit=str(gas + 1))})
+        status, body = http("POST", f"{url}/api/v1/eth2/sign/{keys[2]}", other)
+        check("daemon: preferences with another gas limit than the approved one are 400", status == 400, f"{status} {body[:80]}")
         # Lighthouse names no fork in an aggregate request: the daemon reads the layout from its shape.
         bare = 0
         for name, example in examples.items():
@@ -1425,6 +1562,78 @@ def test_exit_version():
         status, body = approved(request(*shapes[next(iter(shapes))], other), "Reject")
         check("exit: rejected on the screen, the daemon answers 403 and the screen is free again",
               status == 403 and "rejected on the device" in body and "is ready" in emu.screen(), f"{status} {body[:80]}")
+    finally:
+        daemon.terminate()
+        emu.stop()
+
+
+def test_aggregate_without_fork_name():
+    """Lighthouse's validator client names no fork in an aggregate request. In Gloas the aggregate
+    keeps Electra's shape but is hashed another way, so the daemon tells the two apart by the fork
+    version it is signed under: known on Hoodi, given with --gloas-fork-version on another network."""
+    exe = os.environ.get("DAEMON")
+    if not exe:
+        print("skip the aggregates that name no fork: DAEMON is not set")
+        return
+    doc = yaml.safe_load(open(f"{DATA}/remote-signing-api/signing/paths/sign.yaml"))
+    examples = {name: e["value"] for name, e in doc["post"]["requestBody"]["content"]["application/json"]["examples"].items()}
+    example = examples["AGGREGATE_AND_PROOF_V2 (GLOAS)"]
+    m = example["aggregate_and_proof"]["data"]
+    g, a = m["aggregate"], m["aggregate"]["data"]
+    body = attestation(a["slot"], a["index"], unhex(a["beacon_block_root"]), a["source"]["epoch"],
+                       unhex(a["source"]["root"]), a["target"]["epoch"], unhex(a["target"]["root"]))
+    parts = (int(m["aggregator_index"]), body, unhex(g["aggregation_bits"]), unhex(g["committee_bits"]),
+             unhex(g["signature"]), unhex(m["selection_proof"]))
+    url = "http://127.0.0.1:9100"
+    arguments = ["--device", "127.0.0.1:9999", "--listen", "127.0.0.1:9100", "--keys", "1"]
+    deneb, fulu, gloas = (bytes.fromhex(v) for v in ("50000910", "70000910", "80000910"))
+    assert int(a["slot"]) < 32  # the requests below put it under one version or the other by the fork's epoch
+
+    def unnamed(previous, current, since, network):
+        """The example's aggregate as Lighthouse sends it: no fork's name, no signing root. Its slot
+        is in epoch 0: under `current` when `since` is 0, under `previous` when it is 1."""
+        fork = {"previous_version": "0x" + previous.hex(), "current_version": "0x" + current.hex(), "epoch": str(since)}
+        return {"type": "AGGREGATE_AND_PROOF", "aggregate_and_proof": m,
+                "fork_info": {"fork": fork, "genesis_validators_root": "0x" + network.hex()}}
+
+    def signed_over(request, expected):
+        status, answer = http("POST", f"{url}/api/v1/eth2/sign/{key}", request, "application/json")
+        ok = status == 200 and bls.Verify(unhex(key), expected, unhex(json.loads(answer)["signature"]))
+        return ok, "" if ok else f"{status} {answer[:80]}"
+
+    emu = Emulator()
+    assert emu.enable(HOODI)[0] == 0x9000
+    emu.sock.close()  # the daemon takes the device from here
+    daemon = start_daemon(exe, arguments, url, "daemon.log")
+    try:
+        key = json.loads(http("GET", url + "/api/v1/eth2/publicKeys")[1])[0]
+        check("aggregate: control, Gloas's hashing and Electra's give two roots for the same aggregate",
+              aggregate_root(GLOAS, *parts, gloas, HOODI) != aggregate_root(ELECTRA, *parts, gloas, HOODI))
+        check("aggregate: on Hoodi, under Gloas's fork version, it is hashed Gloas's way",
+              *signed_over(unnamed(fulu, gloas, 0, HOODI), aggregate_root(GLOAS, *parts, gloas, HOODI)))
+        check("aggregate: on Hoodi, under Fulu's fork version, it is hashed Electra's way",
+              *signed_over(unnamed(fulu, gloas, 1, HOODI), aggregate_root(ELECTRA, *parts, fulu, HOODI)))
+        status, answer = http("POST", f"{url}/api/v1/eth2/sign/{key}", unnamed(deneb, deneb, 0, HOODI))
+        check("aggregate: on Hoodi, Electra's shape under Deneb's fork version is 400",
+              status == 400 and "not a fork this signer knows" in answer, f"{status} {answer[:80]}")
+        daemon.terminate()
+        daemon.wait(20)
+
+        # The examples' network, which the daemon does not know, has the same fork version for every
+        # fork: without the option, the aggregate is hashed Electra's way; with it, Gloas's way.
+        network, version = unhex(example["fork_info"]["genesis_validators_root"]), unhex(
+            example["fork_info"]["fork"]["current_version"])
+        emu.sock = socket.create_connection(("127.0.0.1", emu.apdu), timeout=60)
+        assert emu.enable(network)[0] == 0x9000
+        emu.sock.close()
+        daemon = start_daemon(exe, arguments, url, "daemon.log")
+        check("aggregate: on another network, without --gloas-fork-version, it is hashed Electra's way",
+              *signed_over(unnamed(version, version, 0, network), aggregate_root(ELECTRA, *parts, version, network)))
+        daemon.terminate()
+        daemon.wait(20)
+        daemon = start_daemon(exe, arguments + ["--gloas-fork-version", "0x" + version.hex()], url, "daemon.log")
+        check("aggregate: with --gloas-fork-version, the example's aggregate is signed over its published root",
+              *signed_over(unnamed(version, version, 0, network), unhex(example["signingRoot"])))
     finally:
         daemon.terminate()
         emu.stop()
@@ -1591,7 +1800,8 @@ def test_release():
     emu = Emulator(started=False)
     root = secrets.token_bytes(32)
     check("the app answers", emu.send(ATTEST, vote(0, root, 0, 1))[1] == NOT_ENABLED)
-    for name, ins, data in (("import", IMPORT, bytes(62)), ("reset", RESET, b""), ("share", SHARE, bytes(200))):
+    for name, ins, data in (("import", IMPORT, bytes(62)), ("reset", RESET, b""), ("share", SHARE, bytes(200)),
+                            ("envelope of any builder", TEST_ENVELOPE, bytes(176))):
         check(f"no {name} command", emu.send(ins, data)[1] == UNKNOWN_COMMAND)
     emu.write(GET_IMPORT_KEY)
     emu.choose("Approve")
@@ -1626,6 +1836,7 @@ def main():
     test_api_examples(emu)
     test_aggregates(emu)
     test_registration(emu)
+    test_gloas(emu)
     test_eip3076(emu)
     test_threshold(emu)
     test_keys(emu)
@@ -1637,6 +1848,7 @@ def main():
     test_before_approval()
     test_daemon()
     test_exit_version()
+    test_aggregate_without_fork_name()
     test_combiner()
     print(f"\n{'FAILED: ' + ', '.join(FAILED) if FAILED else 'ALL PASSED'}")
     return bool(FAILED)

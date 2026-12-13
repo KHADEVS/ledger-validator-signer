@@ -7,8 +7,9 @@
  *   one: a write cut by a power loss leaves the latest copy readable, and the signature was not
  *   made yet. A key with no copy left to read signs no vote and no block.
  * - Automatic signing has to be enabled on the device, for one network that it shows.
- * - A voluntary exit needs a press each time. A builder registration is signed only for the fee
- *   recipient and gas limit that were approved on the device.
+ * - A voluntary exit needs a press each time. A builder registration, and since Gloas a proposer's
+ *   preferences, are signed only for the fee recipient and gas limit that were approved on the
+ *   device. A payload envelope is signed only for a payload the validator built itself.
  * - Every other duty gets its own domain here, so none of them can come out as a block or a vote.
  * - A key share can be imported, encrypted to a key made in the device. The device shows what it
  *   imports and from which point it will sign, and asks. A slot then signs every duty like a key.
@@ -822,6 +823,105 @@ int handler_sign_registration(const uint8_t *d) {
     hash2(leaf[2], leaf[3], leaf[1]);
     hash2(leaf[0], leaf[1], object);
     signing_root4(object, builder, d + 4, zero, root);
+    return sign_root(key, NULL, root);
+}
+
+/*
+ * Gloas: a vote of the payload timeliness committee, PayloadAttestationData. Nothing in it can be
+ * slashed. header | beacon_block_root 32 | slot 8 | payload_present 1 | blob_data_available 1, and a
+ * boolean is 0 or 1.
+ */
+int handler_sign_payload_attestation(const uint8_t *d) {
+    uint32_t key;
+    uint8_t leaf[4][32], object[32], root[32];
+    int sw = check_duty(d, &key);
+    if (sw != 0) {
+        return io_send_sw(sw);
+    }
+    const uint8_t *p = d + DUTY_HEADER;
+    if (p[40] > 1 || p[41] > 1) {
+        return io_send_sw(SW_BAD_DUTY);
+    }
+    memcpy(leaf[0], p, 32);
+    leaf_u64(leaf[1], p + 32);
+    memset(leaf[2], 0, 64);
+    leaf[2][0] = p[40];
+    leaf[3][0] = p[41];
+    hash2(leaf[0], leaf[1], leaf[0]);
+    hash2(leaf[2], leaf[3], leaf[1]);
+    hash2(leaf[0], leaf[1], object);
+    signing_root(object, 0x0C, d + 4, d + 8, root);
+    return sign_root(key, NULL, root);
+}
+
+/*
+ * Gloas: the envelope of an execution payload that the validator built itself. The payload and the
+ * execution requests come as their roots, computed by the host as a block's body is; the envelope
+ * is hashed here, a progressive container of five fields (EIP-7495, EIP-7916). A validator's key
+ * signs no other builder's envelope: builder_index must be BUILDER_INDEX_SELF_BUILD.
+ * header | payload 32 | execution requests 32 | builder_index 8 | beacon_block_root 32 |
+ * parent_beacon_block_root 32
+ */
+static int sign_envelope(const uint8_t *d, bool any_builder) {
+    static const uint8_t self_build[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    uint32_t key;
+    uint8_t a[32], b[32], object[32], root[32], zero[32] = {0}, fields[32] = {0x1f};
+    int sw = check_duty(d, &key);
+    if (sw != 0) {
+        return io_send_sw(sw);
+    }
+    const uint8_t *e = d + DUTY_HEADER;
+    if (!any_builder && memcmp(e + 64, self_build, 8) != 0) {
+        return io_send_sw(SW_BAD_DUTY);
+    }
+    /* The spine: the first field alone, then a subtree of the next four, closed by a zero node. */
+    leaf_u64(b, e + 64);
+    hash2(e + 32, b, a);
+    hash2(e + 72, e + 104, b);
+    hash2(a, b, a);
+    hash2(a, zero, a);
+    hash2(e, a, a);
+    /* The five fields are all active: 0b11111. */
+    hash2(a, fields, object);
+    signing_root(object, 0x0B, d + 4, d + 8, root);
+    return sign_root(key, NULL, root);
+}
+
+int handler_sign_envelope(const uint8_t *d) {
+    return sign_envelope(d, false);
+}
+
+#ifdef TEST_BUILD
+/* The consensus-specs vectors are envelopes of many builders: the test build hashes them all. */
+int handler_test_sign_envelope(const uint8_t *d) {
+    return sign_envelope(d, true);
+}
+#endif
+
+/*
+ * Gloas: the proposer's preferences for a slot, which builders read. Signed only for the fee
+ * recipient and gas limit approved on the device, as a builder registration is.
+ * header | dependent_root 32 | proposal_slot 8 | validator_index 8 | fee recipient 20 | gas limit 8
+ */
+int handler_sign_preferences(const uint8_t *d) {
+    uint32_t key;
+    uint8_t leaf[8][32], object[32], root[32];
+    int sw = check_duty(d, &key);
+    if (sw != 0) {
+        return io_send_sw(sw);
+    }
+    const uint8_t *p = d + DUTY_HEADER;
+    if (N_nv.fee_set != 1 || memcmp((const void *) N_nv.fee, p + 48, 28) != 0) {
+        return io_send_sw(SW_SETTING);
+    }
+    memcpy(leaf[0], p, 32);
+    leaf_u64(leaf[1], p + 32);
+    leaf_u64(leaf[2], p + 40);
+    memset(leaf[3], 0, 32);
+    memcpy(leaf[3], p + 48, 20);
+    leaf_u64(leaf[4], p + 68);
+    root_of_5(leaf, object);
+    signing_root(object, 0x0D, d + 4, d + 8, root);
     return sign_root(key, NULL, root);
 }
 
