@@ -2063,6 +2063,28 @@ def test_randao_ahead():
                 time.sleep(0.25)
                 with open(f"{WORK}/{log_name}") as log:
                     said = log.read()
+            if ahead == "yes":
+                # The device busy, an exit waiting for a press on its screen: a reveal signed ahead
+                # goes back at once all the same, without waiting for the device.
+                exit_request = {"type": "VOLUNTARY_EXIT", "fork_info": info,
+                                "voluntary_exit": {"epoch": str(epoch), "validator_index": "123456"}}
+                exited = []
+                pressing = threading.Thread(target=lambda: exited.append(
+                    http("POST", f"{url}/api/v1/eth2/sign/{key}", exit_request, "application/json")[0]))
+                pressing.start()
+                time.sleep(0.5)  # the exit is on the screen
+                began, got = time.monotonic(), []
+                asking = threading.Thread(target=lambda: got.append((*reveal(epoch), time.monotonic() - began)))
+                asking.start()
+                asking.join(2)
+                while_busy = bool(got)  # answered before the press
+                emu.choose("Approve")
+                pressing.join(60)
+                asking.join(60)
+                ok, detail, took = got[0] if got else (False, "no answer", 0)
+                check("ahead: while the device waits for a press, a reveal signed ahead is answered at once",
+                      while_busy and ok and took < 0.5 and exited == [200],
+                      f"{detail}, in {took * 1000:.0f} ms, before the press: {while_busy}, exit {exited}")
             emu.stop()
             lines = [line for line in said.splitlines() if " ahead, " in line]
             if ahead == "yes":

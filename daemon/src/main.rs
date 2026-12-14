@@ -40,6 +40,13 @@ const HOLD: Duration = Duration::from_secs(2);
 /// slot come in bursts, at its start and when its votes and aggregates are due, and a reveal
 /// signed ahead holds the device for as long as any signature: it is signed in a lull.
 const IDLE: Duration = Duration::from_millis(1500);
+/// How long a request of rank `LATER` or more waits before the device takes it. Requests come in
+/// bursts: in a rehearsal with three clients, twice a selection proof for a slot more than 60
+/// slots ahead came in the same millisecond as the RANDAO reveal of a block. The device took the
+/// proof, and the block waited as long as a signature takes. Now the reveal goes first.
+const SETTLE: Duration = Duration::from_millis(50);
+/// The first rank of the requests that are not due in the slot under way.
+const LATER: u8 = 4;
 /// Capella's fork version on the networks the device shows by name: Mainnet, Hoodi and Sepolia,
 /// by genesis_validators_root.
 const CAPELLA: [(&str, [u8; 4]); 3] = [
@@ -307,9 +314,49 @@ impl Kept {
     }
 }
 
-/// `ask`, for a command whose answer is kept.
-fn ask_kept(device: &mut Device, kept: &mut Kept, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
-    kept.answer(ins, data, || ask(device, ins, data))
+/// The answers kept, shared by the thread that receives requests and the one that keeps the device.
+fn lock(kept: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `ask`, for a command whose answer is kept. The answers stay open to the thread that receives
+/// requests while the device signs.
+fn ask_kept(device: &mut Device, kept: &Mutex<Kept>, ins: u8, data: &[u8]) -> Res<Vec<u8>> {
+    if let Some(answer) = lock(kept).answers.get(&(ins, data.to_vec())) {
+        return Ok(answer.clone());
+    }
+    let answer = ask(device, ins, data)?;
+    lock(kept).answer(ins, data, || Ok(answer))
+}
+
+/// The command and its data for a request whose answer is kept: a selection proof or a RANDAO
+/// reveal. None for any other request.
+fn kept_duty(kind: &str, key: u32, r: &Value) -> Option<Res<(u8, Vec<u8>)>> {
+    let (ins, data) = match kind {
+        "AGGREGATION_SLOT" => (device::AGGREGATION_SLOT, slot_duty(key, r)),
+        "RANDAO_REVEAL" => (device::RANDAO, randao_duty(key, r)),
+        "SYNC_COMMITTEE_SELECTION_PROOF" => (device::SYNC_SELECTION, selection_duty(key, r)),
+        _ => return None,
+    };
+    Some(data.map(|data| (ins, data)))
+}
+
+/// What the device signs for an aggregation slot proof: the header and the slot.
+fn slot_duty(key: u32, r: &Value) -> Res<Vec<u8>> {
+    let slot = &r["aggregation_slot"]["slot"];
+    let mut duty = header(key, r, number(slot, "slot")? / 32)?;
+    duty.extend(le(slot, "slot")?);
+    Ok(duty)
+}
+
+/// What the device signs for a sync committee selection proof: the header, the slot and the
+/// subcommittee.
+fn selection_duty(key: u32, r: &Value) -> Res<Vec<u8>> {
+    let m = &r["sync_aggregator_selection_data"];
+    let mut duty = header(key, r, number(&m["slot"], "slot")? / 32)?;
+    duty.extend(le(&m["slot"], "slot")?);
+    duty.extend(le(&m["subcommittee_index"], "subcommittee_index")?);
+    Ok(duty)
 }
 
 /// What the device signs for a RANDAO reveal: the header and the epoch.
@@ -496,13 +543,17 @@ fn since_electra(config: &Config, fork: [u8; 4], network: &[u8]) -> Res<u8> {
 
 fn sign(
     device: &mut Device,
-    kept: &mut Kept,
+    kept: &Mutex<Kept>,
     config: &Config,
     key: u32,
     public_key: &[u8],
     r: &Value,
 ) -> Res<Vec<u8>> {
     let kind = r["type"].as_str().unwrap_or("");
+    if let Some(duty) = kept_duty(kind, key, r) {
+        let (ins, data) = duty?;
+        return ask_kept(device, kept, ins, &data);
+    }
     match kind {
         "ATTESTATION" => {
             let a = &r["attestation"];
@@ -523,25 +574,11 @@ fn sign(
             }
             ask(device, device::BLOCK, &duty)
         }
-        "AGGREGATION_SLOT" => {
-            let slot = &r["aggregation_slot"]["slot"];
-            let mut duty = header(key, r, number(slot, "slot")? / 32)?;
-            duty.extend(le(slot, "slot")?);
-            ask_kept(device, kept, device::AGGREGATION_SLOT, &duty)
-        }
-        "RANDAO_REVEAL" => ask_kept(device, kept, device::RANDAO, &randao_duty(key, r)?),
         "SYNC_COMMITTEE_MESSAGE" => {
             let m = &r["sync_committee_message"];
             let mut duty = header(key, r, number(&m["slot"], "slot")? / 32)?;
             duty.extend(sized::<32>(&m["beacon_block_root"], "beacon_block_root")?);
             ask(device, device::SYNC_MESSAGE, &duty)
-        }
-        "SYNC_COMMITTEE_SELECTION_PROOF" => {
-            let m = &r["sync_aggregator_selection_data"];
-            let mut duty = header(key, r, number(&m["slot"], "slot")? / 32)?;
-            duty.extend(le(&m["slot"], "slot")?);
-            duty.extend(le(&m["subcommittee_index"], "subcommittee_index")?);
-            ask_kept(device, kept, device::SYNC_SELECTION, &duty)
         }
         "SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF" => {
             let m = &r["contribution_and_proof"];
@@ -801,6 +838,8 @@ struct Waiting {
     key: Vec<u8>,
     parsed: Value,
     request: http::Request,
+    /// When it came.
+    came: Instant,
 }
 
 /// The requests waiting for the device, and a signal for each one added.
@@ -808,6 +847,9 @@ struct Waiting {
 struct Queue {
     waiting: Mutex<Vec<Waiting>>,
     added: Condvar,
+    /// Until when the device is kept for a proposal whose RANDAO reveal was answered without it,
+    /// from the answers kept: only votes and sync committee messages go before the block.
+    held: Mutex<Option<Instant>>,
 }
 
 impl Queue {
@@ -819,19 +861,71 @@ impl Queue {
         self.added.notify_one();
     }
 
+    /// Keeps the device for a proposal's next request until `until`, or until it comes.
+    fn hold(&self, until: Instant) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(until);
+        self.added.notify_all();
+    }
+
+    /// Whether the device is kept for a proposal, and until when.
+    fn holding(&self) -> Option<Instant> {
+        let held = *self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.filter(|until| *until > Instant::now())
+    }
+
+    /// The first waiting request of rank `most` or lower, or of rank 1 or lower while the device
+    /// is kept for a proposal; the proposal's request ends the hold. One of rank `LATER` or more
+    /// goes once it has waited `SETTLE`. With none, when to look again: when the hold ends or a
+    /// request has waited long enough.
+    fn take(&self, list: &mut Vec<Waiting>, most: u8) -> Result<Waiting, Option<Instant>> {
+        let held = self.holding();
+        let most = if held.is_some() { most.min(1) } else { most };
+        let now = Instant::now();
+        let first = (0..list.len())
+            .filter(|&at| list[at].rank <= most)
+            .filter(|&at| list[at].rank < LATER || now >= list[at].came + SETTLE)
+            .min_by_key(|&at| (list[at].rank, list[at].number));
+        match first {
+            Some(first) => {
+                let next = list.remove(first);
+                if next.rank == 0 {
+                    *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                }
+                Ok(next)
+            }
+            None => {
+                let settled = list
+                    .iter()
+                    .filter(|w| w.rank <= most)
+                    .map(|w| w.came + SETTLE)
+                    .min();
+                Err(held.into_iter().chain(settled).min())
+            }
+        }
+    }
+
     /// The request to serve next, once there is one.
     fn next(&self) -> Waiting {
         let mut list = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        while list.is_empty() {
-            list = self
-                .added
-                .wait(list)
-                .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match self.take(&mut list, u8::MAX) {
+                Ok(next) => return next,
+                Err(Some(again)) => {
+                    let left = again.saturating_duration_since(Instant::now());
+                    list = self
+                        .added
+                        .wait_timeout(list, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                Err(None) => {
+                    list = self
+                        .added
+                        .wait(list)
+                        .unwrap_or_else(PoisonError::into_inner)
+                }
+            }
         }
-        let first = (0..list.len())
-            .min_by_key(|&at| (list[at].rank, list[at].number))
-            .expect("a request");
-        list.remove(first)
     }
 
     /// The request to serve next among those of rank `most` or lower, as soon as one is waiting,
@@ -839,16 +933,19 @@ impl Queue {
     fn next_before(&self, until: Instant, most: u8) -> Option<Waiting> {
         let mut list = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            let first = (0..list.len())
-                .filter(|&at| list[at].rank <= most)
-                .min_by_key(|&at| (list[at].rank, list[at].number));
-            if let Some(first) = first {
-                return Some(list.remove(first));
-            }
+            let again = match self.take(&mut list, most) {
+                Ok(next) => return Some(next),
+                Err(again) => again,
+            };
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
             }
+            // A hold that ends first, or a request that has waited long enough, lets more
+            // requests go: look again then.
+            let left = again.map_or(left, |a| {
+                left.min(a.saturating_duration_since(Instant::now()))
+            });
             list = self
                 .added
                 .wait_timeout(list, left)
@@ -1061,6 +1158,7 @@ fn serve_combined(config: &Config) -> Result<(), String> {
 /// Answers at once what the device is not needed for, and queues the signing requests for it.
 fn receive(
     requests: mpsc::Receiver<http::Request>,
+    kept: &Mutex<Kept>,
     keys: &[Vec<u8>],
     shares: &[(u32, u8, Vec<u8>)],
     queue: &Queue,
@@ -1122,6 +1220,18 @@ fn receive(
                     if let Some(slot) = made_in(&kind, &parsed) {
                         latest = latest.max(Some(slot));
                     }
+                    // An answer the device gave before goes back now, without waiting for what
+                    // the device is signing: a RANDAO reveal signed ahead reaches a proposal at once.
+                    if let Some(Ok((ins, data))) = kept_duty(&kind, slot, &parsed) {
+                        let answer = lock(kept).answers.get(&(ins, data)).cloned();
+                        if let Some(answer) = answer {
+                            if proposal_goes_on(&kind, &parsed) {
+                                queue.hold(Instant::now() + HOLD);
+                            }
+                            reply(request, Ok(answer));
+                            continue;
+                        }
+                    }
                     queue.add(Waiting {
                         rank,
                         number,
@@ -1130,6 +1240,7 @@ fn receive(
                         key,
                         parsed,
                         request,
+                        came: Instant::now(),
                     });
                 }
                 Err(why) => reply(request, Err(why)),
@@ -1172,28 +1283,36 @@ fn serve(config: &Config) -> Result<(), String> {
     );
     let queue = Arc::new(Queue::default());
     let incoming = queue.clone();
-    std::thread::spawn(move || receive(requests, &keys, &shares, &incoming));
-    let mut kept = Kept::default();
+    let kept = Arc::new(Mutex::new(Kept::default()));
+    let answers = kept.clone();
+    std::thread::spawn(move || receive(requests, &answers, &keys, &shares, &incoming));
     let mut ahead = Ahead::default();
     // The device signs one request at a time, the first in the order of `rank` of those waiting.
     // After a RANDAO reveal or a Gloas block it is kept for the proposal's next request, until
     // that comes or for `HOLD`, and signs only votes and sync committee messages meanwhile. Left
-    // idle for `IDLE`, it signs a RANDAO reveal ahead, if one is in line.
+    // idle for `IDLE`, it signs a RANDAO reveal ahead, if one is in line. A reveal kept from
+    // before is answered when it comes, by the thread that receives it, which keeps the device
+    // for the block the same way (`Queue::hold`).
     let mut held: Option<Instant> = None;
     loop {
         let next = match held.and_then(|until| queue.next_before(until, 1)) {
             Some(next) => next,
             None => {
                 held = None;
-                if !config.randao_ahead || !ahead.waiting(&kept) {
+                if !config.randao_ahead || queue.holding().is_some() || !ahead.waiting(&lock(&kept))
+                {
                     queue.next()
                 } else if let Some(next) = queue.next_before(Instant::now() + IDLE, u8::MAX) {
                     next
                 } else {
-                    if let Some(((epoch, slot), duty)) = ahead.take(&kept) {
+                    let taken = match queue.holding() {
+                        Some(_) => None,
+                        None => ahead.take(&lock(&kept)),
+                    };
+                    if let Some(((epoch, slot), duty)) = taken {
                         // A refusal is left for the request itself to meet, with its reason.
                         let started = Instant::now();
-                        let said = match ask_kept(&mut device, &mut kept, device::RANDAO, &duty) {
+                        let said = match ask_kept(&mut device, &kept, device::RANDAO, &duty) {
                             Ok(_) => format!("signed in {} ms", started.elapsed().as_millis()),
                             Err(Device(why)) => format!("not signed: {why}"),
                             Err(_) => "not signed".to_owned(),
@@ -1205,7 +1324,7 @@ fn serve(config: &Config) -> Result<(), String> {
             }
         };
         if config.randao_ahead {
-            ahead.note(next.slot, &next.kind, &next.parsed, &kept);
+            ahead.note(next.slot, &next.kind, &next.parsed, &lock(&kept));
         }
         if next.rank == 0 {
             held = None;
@@ -1224,7 +1343,7 @@ fn serve(config: &Config) -> Result<(), String> {
         let goes_on = proposal_goes_on(&next.kind, &next.parsed);
         let outcome = sign(
             &mut device,
-            &mut kept,
+            &kept,
             config,
             next.slot,
             &next.key,
@@ -1594,6 +1713,7 @@ mod tests {
             key: vec![0; 48],
             parsed: Value::Null,
             request: http::Request::made_up(),
+            came: Instant::now(),
         }
     }
 
@@ -1677,6 +1797,114 @@ mod tests {
         // The proofs are still there, for after the proposal.
         assert_eq!(queue.next().slot, 1);
         assert_eq!(queue.next().slot, 2);
+    }
+
+    #[test]
+    fn a_reveal_answered_from_the_kept_ones_keeps_the_device_for_the_block() {
+        // The thread that receives requests answered the reveal itself and holds the device: a
+        // proof waiting already, or coming after, waits for the block; a vote does not.
+        let queue = Arc::new(Queue::default());
+        queue.add(waiting("SYNC_COMMITTEE_SELECTION_PROOF", 1));
+        queue.hold(Instant::now() + HOLD);
+        let later = queue.clone();
+        let adding = std::thread::spawn(move || {
+            later.add(waiting("AGGREGATION_SLOT", 2));
+            later.add(waiting("ATTESTATION", 3));
+            std::thread::sleep(Duration::from_millis(100));
+            later.add(waiting("BLOCK_V2", 4));
+        });
+        let start = Instant::now();
+        let order: Vec<u32> = (0..2).map(|_| queue.next().slot).collect();
+        assert_eq!(order, [3, 4]);
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        adding.join().unwrap();
+        // The block ended the hold: the proofs go now, in the order they came.
+        assert!(queue.holding().is_none());
+        assert_eq!(queue.next().slot, 1);
+        assert_eq!(queue.next().slot, 2);
+    }
+
+    #[test]
+    fn a_reveal_that_comes_with_a_proof_far_ahead_goes_first() {
+        // As in slots 38 and 124 of a rehearsal: the proof came first, by a hair, while the
+        // device had nothing to do, and the device took it before the reveal was in.
+        let queue = Arc::new(Queue::default());
+        queue.add(waiting("SYNC_COMMITTEE_SELECTION_PROOF", 1));
+        let later = queue.clone();
+        let adding = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            later.add(waiting("RANDAO_REVEAL", 2));
+        });
+        assert_eq!(queue.next().slot, 2);
+        adding.join().unwrap();
+        assert_eq!(queue.next().slot, 1);
+    }
+
+    #[test]
+    fn a_request_not_due_in_the_slot_goes_once_it_has_waited() {
+        let queue = Queue::default();
+        let start = Instant::now();
+        queue.add(waiting("VALIDATOR_REGISTRATION", 1));
+        queue.add(waiting("AGGREGATION_SLOT", 2));
+        queue.add(waiting("ATTESTATION", 3));
+        // A vote goes at once, the rest once it has waited, in the order of rank.
+        assert_eq!(queue.next().slot, 3);
+        assert!(start.elapsed() < SETTLE);
+        assert_eq!(queue.next().slot, 2);
+        assert!(start.elapsed() >= SETTLE);
+        assert_eq!(queue.next().slot, 1);
+        // While the device waits for its turn, a request that waited goes then.
+        let queue = Queue::default();
+        queue.add(waiting("SYNC_COMMITTEE_SELECTION_PROOF", 4));
+        let until = Instant::now() + Duration::from_secs(5);
+        let start = Instant::now();
+        assert_eq!(queue.next_before(until, u8::MAX).map(|w| w.slot), Some(4));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_hold_with_no_block_ends_on_its_own() {
+        let queue = Queue::default();
+        queue.add(waiting("AGGREGATION_SLOT", 1));
+        queue.hold(Instant::now() + Duration::from_millis(100));
+        let start = Instant::now();
+        assert_eq!(queue.next().slot, 1);
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        assert!(queue.holding().is_none());
+    }
+
+    #[test]
+    fn a_kept_answer_is_found_from_the_request_alone() {
+        // What the receiving thread looks up is what the device was asked: the same command and data.
+        let r = json!({
+            "type": "RANDAO_REVEAL",
+            "fork_info": {
+                "fork": {"previous_version": "0x10000d1d", "current_version": "0x80000d1d", "epoch": "1"},
+                "genesis_validators_root": format!("0x{}", "81".repeat(32))
+            },
+            "randao_reveal": {"epoch": "3"}
+        });
+        let Some(Ok((ins, data))) = kept_duty("RANDAO_REVEAL", 5, &r) else {
+            panic!("a reveal's answer is kept");
+        };
+        assert_eq!(ins, device::RANDAO);
+        assert_eq!(Some(data.clone()), randao_duty(5, &r).ok());
+        let kept = Mutex::new(Kept::default());
+        assert!(lock(&kept).answer(ins, &data, || Ok(vec![7; 96])).is_ok());
+        assert_eq!(lock(&kept).answers.get(&(ins, data)), Some(&vec![7; 96]));
+        // Another epoch, or a vote, is not looked up there.
+        let mut other = r.clone();
+        other["randao_reveal"]["epoch"] = json!("4");
+        let Some(Ok((_, data))) = kept_duty("RANDAO_REVEAL", 5, &other) else {
+            panic!("a reveal's answer is kept");
+        };
+        assert!(!lock(&kept).has(ins, &data));
+        assert!(kept_duty("ATTESTATION", 5, &r).is_none());
+        // A request that cannot be read is left to the device's turn, where it is refused.
+        assert!(matches!(
+            kept_duty("RANDAO_REVEAL", 5, &json!({})),
+            Some(Err(_))
+        ));
     }
 
     #[test]
