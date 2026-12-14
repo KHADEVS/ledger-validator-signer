@@ -1,0 +1,9 @@
+Key generation on one thread of an AMD Ryzen 7 5700X (8 cores, 16 threads), WSL 2, `xmss-host gen K`:
+a pruned leanXMSS key over 2^K leaves, then a pruned leanVRF key over 2^K slots, in seconds.
+
+2^16: 1.937 0.030
+2^18: 7.598 0.115
+2^20: 30.991 0.451
+
+The full keys (2^32) at the 2^20 rate: about 35 hours for leanXMSS (237 * 2^32 permutations) and about
+31 minutes for leanVRF, on one thread. The reference code builds a key on one thread.

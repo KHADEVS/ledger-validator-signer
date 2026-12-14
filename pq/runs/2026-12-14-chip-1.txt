@@ -1,0 +1,30 @@
+19:03:24 XMSS Bench on the Nano S Plus
+test key loaded: public key f6b02b30f4a485bb4c38633f65700bc0ce2ece6a21123301bcb8b92e171a57f10e762e8d, leaves 0..1023
+leaf    1  c   55627  device   273.5 ms (start   5.9, finish   195.7, out  71.8)  host search   18.4 ms  admissible c below 2^21: 13  verifies, same as the reference signer
+leaf    4  c   35580  device   272.7 ms (start   5.9, finish   195.0, out  71.8)  host search   10.7 ms  admissible c below 2^21: 17  verifies, same as the reference signer
+leaf    7  c   75554  device   273.2 ms (start   6.3, finish   195.4, out  71.5)  host search   23.2 ms  admissible c below 2^21: 16  verifies, same as the reference signer
+leaf   10  c  323380  device   272.9 ms (start   6.0, finish   195.3, out  71.7)  host search   96.7 ms  verifies, same as the reference signer
+leaf   13  c   85745  device   271.8 ms (start   5.8, finish   194.4, out  71.6)  host search   25.7 ms  verifies, same as the reference signer
+leaf   16  c  127634  device   272.6 ms (start   6.2, finish   194.9, out  71.5)  host search   38.1 ms  verifies, same as the reference signer
+leaf   19  c   45686  device   273.3 ms (start   6.8, finish   195.1, out  71.5)  host search   13.2 ms  verifies, same as the reference signer
+leaf   22  c  360723  device   272.0 ms (start   5.7, finish   194.8, out  71.4)  host search  110.5 ms  verifies, same as the reference signer
+leaf   25  c  223408  device   272.1 ms (start   6.2, finish   194.6, out  71.3)  host search   65.9 ms  verifies, same as the reference signer
+leaf   28  c   80112  device   271.6 ms (start   6.4, finish   193.7, out  71.4)  host search   25.9 ms  verifies, same as the reference signer
+leaf   31  c   61222  device   271.1 ms (start   6.0, finish   193.7, out  71.5)  host search   18.9 ms  verifies, same as the reference signer
+leaf   34  c   54009  device   271.8 ms (start   6.2, finish   194.2, out  71.4)  host search   18.4 ms  verifies, same as the reference signer
+leaf   37  c   98225  device   271.9 ms (start   6.3, finish   194.4, out  71.3)  host search   29.2 ms  verifies, same as the reference signer
+leaf   40  c    1088  device   271.4 ms (start   5.9, finish   194.2, out  71.3)  host search    0.4 ms  verifies, same as the reference signer
+leaf   43  c   59837  device   271.4 ms (start   6.5, finish   193.5, out  71.4)  host search   17.9 ms  verifies, same as the reference signer
+leaf   46  c  136158  device   271.0 ms (start   6.2, finish   193.6, out  71.2)  host search   40.6 ms  verifies, same as the reference signer
+leaf   49  c   53381  device   270.8 ms (start   6.2, finish   193.3, out  71.3)  host search   15.9 ms  verifies, same as the reference signer
+leaf   52  c    3196  device   270.7 ms (start   6.1, finish   193.3, out  71.3)  host search    1.2 ms  verifies, same as the reference signer
+leaf   55  c  106957  device   270.6 ms (start   6.2, finish   193.2, out  71.2)  host search   32.0 ms  verifies, same as the reference signer
+leaf   58  c  205006  device   271.6 ms (start   6.3, finish   194.0, out  71.3)  host search   62.8 ms  verifies, same as the reference signer
+ok   refuses a second finish with no start: 0x6985
+ok   refuses another message at the last leaf signed: 0x6986
+ok   refuses a leaf below the last leaf signed: 0x6986
+ok   refuses a c whose digest is not a codeword (c + 1): 0x6a80
+ok   refuses a c of 2^21: 0x6a84
+
+20 signatures, 0 not verified or not the reference's; device median 271.8 ms (min 270.6, max 273.5), finish median 194.3 ms; host search median 24.5 ms; first signature 273.5 ms
+19:03:35 done

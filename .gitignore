@@ -8,3 +8,4 @@ tests/data/
 __pycache__/
 daemon/target/
 release-sdk/
+pq/host/target/

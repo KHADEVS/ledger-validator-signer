@@ -1,0 +1,126 @@
+20:19:01 XMSS Bench 0.0.3 on the Nano S Plus: sign 600
+test key loaded: public key a1925fdfc07812e1d80292f5c2575cc81f36cdfaae2bd3a0488ed88e2a8a5ce02b7aae81, leaves 0..1023
+record: leaf 89 signed with c 46123
+20:19:02 leaf   90: verifies, same as the reference signer, 325 ms
+20:19:02 leaf   91: verifies, same as the reference signer, 481 ms
+20:19:03 leaf   92: verifies, same as the reference signer, 368 ms
+20:19:03 leaf   93: verifies, same as the reference signer, 478 ms
+20:19:04 leaf   94: verifies, same as the reference signer, 311 ms
+20:19:04 leaf   95: verifies, same as the reference signer, 333 ms
+20:19:05 leaf   96: verifies, same as the reference signer, 333 ms
+20:19:05 leaf   97: verifies, same as the reference signer, 302 ms
+20:19:05 leaf   98: verifies, same as the reference signer, 413 ms
+20:19:06 leaf   99: verifies, same as the reference signer, 383 ms
+20:19:06 leaf  100: verifies, same as the reference signer, 438 ms
+20:19:07 leaf  101: verifies, same as the reference signer, 303 ms
+20:19:07 leaf  102: verifies, same as the reference signer, 295 ms
+20:19:08 leaf  103: verifies, same as the reference signer, 299 ms
+20:19:08 leaf  104: verifies, same as the reference signer, 365 ms
+20:19:09 leaf  105: verifies, same as the reference signer, 328 ms
+20:19:09 leaf  106: verifies, same as the reference signer, 324 ms
+20:19:09 leaf  107: verifies, same as the reference signer, 300 ms
+20:19:10 leaf  108: verifies, same as the reference signer, 405 ms
+20:19:10 leaf  109: verifies, same as the reference signer, 320 ms
+20:19:11 leaf  110: verifies, same as the reference signer, 492 ms
+20:19:11 leaf  111: verifies, same as the reference signer, 400 ms
+20:19:12 leaf  112: verifies, same as the reference signer, 464 ms
+20:19:12 leaf  113: verifies, same as the reference signer, 443 ms
+20:19:13 leaf  114: verifies, same as the reference signer, 356 ms
+20:19:13 leaf  115: verifies, same as the reference signer, 457 ms
+20:19:14 leaf  116: verifies, same as the reference signer, 284 ms
+20:19:14 leaf  117: verifies, same as the reference signer, 344 ms
+20:19:15 leaf  118: verifies, same as the reference signer, 409 ms
+20:19:16 leaf  119: verifies, same as the reference signer, 304 ms
+20:19:16 leaf  120: verifies, same as the reference signer, 315 ms
+20:19:17 leaf  121: verifies, same as the reference signer, 292 ms
+20:19:17 leaf  122: verifies, same as the reference signer, 306 ms
+20:19:17 leaf  123: verifies, same as the reference signer, 292 ms
+20:19:18 leaf  124: verifies, same as the reference signer, 345 ms
+20:19:18 leaf  125: verifies, same as the reference signer, 345 ms
+20:19:19 leaf  126: verifies, same as the reference signer, 340 ms
+20:19:19 leaf  127: verifies, same as the reference signer, 395 ms
+20:19:20 leaf  128: verifies, same as the reference signer, 367 ms
+20:19:20 leaf  129: verifies, same as the reference signer, 301 ms
+20:19:20 leaf  130: verifies, same as the reference signer, 404 ms
+20:19:21 leaf  131: verifies, same as the reference signer, 455 ms
+20:19:22 leaf  132: verifies, same as the reference signer, 335 ms
+20:19:22 leaf  133: verifies, same as the reference signer, 316 ms
+20:19:22 leaf  134: verifies, same as the reference signer, 406 ms
+20:19:23 leaf  135: verifies, same as the reference signer, 339 ms
+20:19:23 leaf  136: verifies, same as the reference signer, 280 ms
+20:19:24 leaf  137: verifies, same as the reference signer, 351 ms
+20:19:24 leaf  138: verifies, same as the reference signer, 312 ms
+20:19:25 leaf  139: verifies, same as the reference signer, 330 ms
+20:19:25 leaf  140: verifies, same as the reference signer, 304 ms
+20:19:25 leaf  141: verifies, same as the reference signer, 363 ms
+20:19:26 leaf  142: verifies, same as the reference signer, 358 ms
+20:19:26 leaf  143: verifies, same as the reference signer, 326 ms
+20:19:27 leaf  144: verifies, same as the reference signer, 385 ms
+20:19:27 leaf  145: verifies, same as the reference signer, 339 ms
+20:19:28 leaf  146: verifies, same as the reference signer, 301 ms
+20:19:28 leaf  147: verifies, same as the reference signer, 317 ms
+20:19:28 leaf  148: verifies, same as the reference signer, 417 ms
+20:19:29 leaf  149: verifies, same as the reference signer, 310 ms
+20:19:29 leaf  150: verifies, same as the reference signer, 328 ms
+20:19:30 leaf  151: verifies, same as the reference signer, 366 ms
+20:19:30 leaf  152: verifies, same as the reference signer, 372 ms
+20:19:31 leaf  153: verifies, same as the reference signer, 359 ms
+20:19:31 leaf  154: verifies, same as the reference signer, 295 ms
+20:19:32 leaf  155: verifies, same as the reference signer, 432 ms
+20:19:32 leaf  156: verifies, same as the reference signer, 305 ms
+20:19:32 leaf  157: verifies, same as the reference signer, 316 ms
+20:19:33 leaf  158: verifies, same as the reference signer, 357 ms
+20:19:33 leaf  159: verifies, same as the reference signer, 358 ms
+20:19:34 leaf  160: verifies, same as the reference signer, 357 ms
+20:19:34 leaf  161: verifies, same as the reference signer, 390 ms
+20:19:35 leaf  162: verifies, same as the reference signer, 339 ms
+20:19:35 leaf  163: verifies, same as the reference signer, 446 ms
+20:19:36 leaf  164: verifies, same as the reference signer, 339 ms
+20:19:36 leaf  165: verifies, same as the reference signer, 311 ms
+20:19:36 leaf  166: verifies, same as the reference signer, 300 ms
+20:19:37 leaf  167: verifies, same as the reference signer, 311 ms
+20:19:37 leaf  168: verifies, same as the reference signer, 308 ms
+20:19:38 leaf  169: verifies, same as the reference signer, 358 ms
+20:19:38 leaf  170: verifies, same as the reference signer, 347 ms
+20:19:38 leaf  171: verifies, same as the reference signer, 312 ms
+20:19:39 leaf  172: verifies, same as the reference signer, 383 ms
+20:19:39 leaf  173: verifies, same as the reference signer, 362 ms
+20:19:40 leaf  174: verifies, same as the reference signer, 470 ms
+20:19:40 leaf  175: verifies, same as the reference signer, 378 ms
+20:19:41 leaf  176: verifies, same as the reference signer, 325 ms
+20:19:41 leaf  177: verifies, same as the reference signer, 438 ms
+20:19:42 leaf  178: verifies, same as the reference signer, 313 ms
+20:19:42 leaf  179: verifies, same as the reference signer, 300 ms
+20:19:43 leaf  180: verifies, same as the reference signer, 337 ms
+20:19:43 leaf  181: verifies, same as the reference signer, 316 ms
+20:19:44 leaf  182: verifies, same as the reference signer, 341 ms
+20:19:44 leaf  183: verifies, same as the reference signer, 432 ms
+20:19:44 leaf  184: verifies, same as the reference signer, 308 ms
+20:19:45 leaf  185: verifies, same as the reference signer, 317 ms
+20:19:45 leaf  186: verifies, same as the reference signer, 292 ms
+20:19:46 leaf  187: verifies, same as the reference signer, 359 ms
+20:19:46 leaf  188: verifies, same as the reference signer, 330 ms
+20:19:47 leaf  189: verifies, same as the reference signer, 308 ms
+20:19:47 leaf  190: verifies, same as the reference signer, 432 ms
+20:19:48 leaf  191: verifies, same as the reference signer, 324 ms
+20:19:49 leaf  192: verifies, same as the reference signer, 294 ms
+20:19:49 leaf  193: verifies, same as the reference signer, 398 ms
+Traceback (most recent call last):
+  File "/root/ledger/pq-repo/xmss_restart.py", line 111, in <module>
+    main()
+  File "/root/ledger/pq-repo/xmss_restart.py", line 55, in main
+    print(f"{time.strftime('%H:%M:%S')} leaf {e:4}: {sign(dev, pp, root, seed, e, m, log)}", flush=True)
+                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/pq-repo/xmss_restart.py", line 30, in sign
+    _, sw, _ = call(dev, 0x22, c.to_bytes(4, "big"))
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/pq-repo/xmss_bench.py", line 70, in call
+    out, sw = dev.exchange(apdu(ins, data, p1))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/pq-repo/xmss_bench.py", line 59, in exchange
+    return bytes(self.d.exchange(apdu, timeout=60)), 0x9000
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/venv/lib/python3.12/site-packages/ledgerblue/comm.py", line 122, in exchange
+    raise BaseException("Error while writing")
+BaseException: Error while writing
+20:19:50 done: exit 0
