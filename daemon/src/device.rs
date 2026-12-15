@@ -59,8 +59,9 @@ const OS_PATIENCE: Duration = Duration::from_secs(2);
 /// A command signed or answered without a press: about a second on the chip, about 7 s when it
 /// derives its key first.
 const DUTY_PATIENCE: Duration = Duration::from_secs(30);
-/// A command that asks on the screen waits for a press, and the app answers no after a minute.
-const SCREEN_PATIENCE: Duration = Duration::from_secs(180);
+/// A command that asks on the screen waits for a press, and the app answers no after a minute. After
+/// a press, the answer can take a few seconds more: a key derived, and a signature.
+const SCREEN_PATIENCE: Duration = Duration::from_secs(90);
 
 /// How long the answer to the command `ins` of the app is waited for.
 fn patience(ins: u8) -> Duration {

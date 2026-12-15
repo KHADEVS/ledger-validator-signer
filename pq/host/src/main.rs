@@ -235,7 +235,7 @@ fn full(seed: &[u8; 32], file: &str) -> String {
         f.sync_data().unwrap();
         bytes.extend_from_slice(nodes.as_flattened());
         j += ROUND;
-        if j % (ROUND * 64) == 0 {
+        if j.is_multiple_of(ROUND * 64) {
             let done = (j - kept) as f64 / (NODES - kept) as f64;
             let took = t.elapsed().as_secs_f64();
             eprintln!(
