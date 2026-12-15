@@ -26,6 +26,13 @@
 \* "erased", as it was meant to be, 0 (KEY_NEW) or a value that is no state ("other"), or "any",
 \* any value. The other variants each plant one fault, to show that the model finds what it is
 \* meant to find.
+\*
+\* st is the key's byte on the page of states, and ok whether the page's check matches. The code
+\* reads a state through its check (Checked): a page whose check fails reads "new" for every key.
+\* Outside "unchecked_sign", a cut write of the page is taken as caught at once and leaves the
+\* key "new", so ok stays TRUE. In "unchecked_sign" a cut leaves any byte and a check that fails,
+\* and a duty reads the byte without the check, while the start, the export and the import
+\* still read it through the check.
 
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -38,7 +45,8 @@ Variants == {"built",
              "no_source",        \* no check of the source against the record
              "sign_first",       \* the signature leaves before the record is written
              "one_copy",         \* the record written over its only copy
-             "first_copy"}       \* the first valid copy read, not the latest
+             "first_copy",       \* the first valid copy read, not the latest
+             "unchecked_sign"}   \* a duty signed on the key's byte, without the page's check
 
 ASSUME Variant \in Variants
 ASSUME CutState \in {"erased", "any"}
@@ -52,9 +60,10 @@ Epochs == 0..MaxEpoch
 Slots == 0..MaxSlot
 States == {"new", "signing", "stopped", "other"}
 
-(* What a cut write of the page of states leaves in this key's state. *)
+(* What a cut write of the page of states leaves in this key's byte. *)
 CutStates ==
-    IF Variant # "unchecked_states" THEN {"new"}
+    IF Variant = "unchecked_sign" THEN States
+    ELSE IF Variant # "unchecked_states" THEN {"new"}
     ELSE IF CutState = "erased" THEN {"new", "other"}
     ELSE States
 
@@ -73,7 +82,8 @@ IsVote(x) == x[1] = "vote"
 
 VARIABLES page,       \* the two copies
           last,       \* the last copy a write completed on this install (for LastRead only)
-          st,         \* the state of the key on this install
+          st,         \* the key's byte on the page of states, on this install
+          ok,         \* whether the page of states matches its check
           signed,     \* every message the key signed, on every install
           exports,    \* every export a person holds
           lastExport, \* the latest of them
@@ -81,7 +91,24 @@ VARIABLES page,       \* the two copies
           started,    \* PERSON: a start or an import was tried on this install
           exported    \* PERSON: an export came out since the last such try
 
-vars == <<page, last, st, signed, exports, lastExport, install, started, exported>>
+vars == <<page, last, st, ok, signed, exports, lastExport, install, started, exported>>
+
+(* read_states: the key's state as the code reads it, through the page's check. *)
+Checked == IF ok THEN st ELSE "new"
+
+(* The state a duty is signed on: through the check, but in "unchecked_sign". *)
+ForDuty == IF Variant = "unchecked_sign" THEN st ELSE Checked
+
+(* A write of the page of states cut short. *)
+CutWrite ==
+    IF Variant = "unchecked_sign" THEN st' \in CutStates /\ ok' = FALSE
+    ELSE st' \in CutStates /\ UNCHANGED ok
+
+(* set_key_state(to): the write lands, is cut before it starts, or is cut short. *)
+StateWrite(to) ==
+    \/ st' = to /\ ok' = TRUE
+    \/ UNCHANGED <<st, ok>>
+    \/ CutWrite
 
 -----------------------------------------------------------------------------
 (* load_mark *)
@@ -143,25 +170,25 @@ SignVote(s, t, d) ==
                    \/ /\ m.a
                       /\ \/ Variant # "no_source" /\ s < m.src
                          \/ IF Variant = "target_below" THEN t < m.tgt ELSE t <= m.tgt
-    IN /\ st = "signing"
+    IN /\ ForDuty = "signing"
        /\ Readable
        /\ ~refused
        /\ \/ Write(n) /\ signed' = signed \cup {v}
           \/ Write(n) /\ UNCHANGED signed
           \/ Cut(n) /\ signed' = IF Variant = "sign_first" THEN signed \cup {v} ELSE signed
-       /\ UNCHANGED <<st, exports, lastExport, install, started, exported>>
+       /\ UNCHANGED <<st, ok, exports, lastExport, install, started, exported>>
 
 SignBlock(sl, d) ==
     LET m == Latest
         n == Stored([m EXCEPT !.b = TRUE, !.slot = sl])
         k == Block(sl, d)
-    IN /\ st = "signing"
+    IN /\ ForDuty = "signing"
        /\ Readable
        /\ ~(m.b /\ sl <= m.slot)
        /\ \/ Write(n) /\ signed' = signed \cup {k}
           \/ Write(n) /\ UNCHANGED signed
           \/ Cut(n) /\ signed' = IF Variant = "sign_first" THEN signed \cup {k} ELSE signed
-       /\ UNCHANGED <<st, exports, lastExport, install, started, exported>>
+       /\ UNCHANGED <<st, ok, exports, lastExport, install, started, exported>>
 
 -----------------------------------------------------------------------------
 (* What a person does on the device's screen. A write of the state lands, is cut before it
@@ -169,10 +196,10 @@ SignBlock(sl, d) ==
 
 (* handler_start_key without a floor: the key signs from this install's record. *)
 StartNew ==
-    /\ st \notin {"signing", "stopped"}
+    /\ Checked \notin {"signing", "stopped"}
     /\ Readable
     /\ Covers(Latest, signed)   \* PERSON: as new only a key with no past beyond this record
-    /\ st' \in {st, "signing"} \cup CutStates
+    /\ StateWrite("signing")
     /\ started' = TRUE
     /\ exported' = FALSE
     /\ UNCHANGED <<page, last, signed, exports, lastExport, install>>
@@ -180,11 +207,11 @@ StartNew ==
 (* handler_start_key with a floor: the record first, then the state. *)
 StartFloor(f) ==
     LET n == Stored(Raise(Latest, f))
-    IN /\ st \notin {"signing", "stopped"}
+    IN /\ Checked \notin {"signing", "stopped"}
        /\ Readable
        /\ Covers(Raise(Latest, f), signed)   \* PERSON: a floor at or above what the key signed
-       /\ \/ Cut(n) /\ UNCHANGED st
-          \/ Write(n) /\ st' \in {st, "signing"} \cup CutStates
+       /\ \/ Cut(n) /\ UNCHANGED <<st, ok>>
+          \/ Write(n) /\ StateWrite("signing")
        /\ started' = TRUE
        /\ exported' = FALSE
        /\ UNCHANGED <<signed, exports, lastExport, install>>
@@ -194,13 +221,14 @@ StartFloor(f) ==
 Export ==
     LET m == Latest
         e == [a |-> m.a, src |-> m.src, tgt |-> m.tgt, b |-> m.b, slot |-> m.slot, inst |-> install]
-    IN /\ IF Variant = "unchecked_states" THEN st # "new" ELSE st \in {"signing", "stopped"}
+    IN /\ IF Variant = "unchecked_states" THEN st # "new" ELSE Checked \in {"signing", "stopped"}
        /\ Readable
        /\ \/ /\ st' = "stopped"
+             /\ ok' = TRUE
              /\ exports' = exports \cup {e}
              /\ lastExport' = e
              /\ exported' = TRUE
-          \/ /\ st' \in {st, "stopped"} \cup CutStates
+          \/ /\ StateWrite("stopped")
              /\ UNCHANGED <<exports, lastExport, exported>>
        /\ UNCHANGED <<page, last, signed, install, started>>
 
@@ -209,8 +237,8 @@ Export ==
 Import(e) ==
     LET n == Stored(Raise(Latest, e))
     IN /\ e.inst = install \/ e = lastExport   \* PERSON: after an update, the last export
-       /\ \/ Cut(n) /\ UNCHANGED st
-          \/ Write(n) /\ st' \in {st, "signing"} \cup CutStates
+       /\ \/ Cut(n) /\ UNCHANGED <<st, ok>>
+          \/ Write(n) /\ StateWrite("signing")
        /\ started' = TRUE
        /\ exported' = FALSE
        /\ UNCHANGED <<signed, exports, lastExport, install>>
@@ -222,6 +250,7 @@ Update ==
     /\ page' = [i \in {0, 1} |-> BlankPage]
     /\ last' = BlankPage
     /\ st' = "new"
+    /\ ok' = TRUE
     /\ install' = install + 1
     /\ started' = FALSE
     /\ exported' = FALSE
@@ -232,7 +261,14 @@ Update ==
 
 (* A write of the page of states for another key, cut short. *)
 StatePageCut ==
-    /\ st' \in CutStates
+    /\ CutWrite
+    /\ UNCHANGED <<page, last, signed, exports, lastExport, install, started, exported>>
+
+(* A write of the page of states for another key that lands: this key's byte is written again as
+   it was read, through the check. *)
+StatePageWrite ==
+    /\ st' = Checked
+    /\ ok' = TRUE
     /\ UNCHANGED <<page, last, signed, exports, lastExport, install, started, exported>>
 
 -----------------------------------------------------------------------------
@@ -241,6 +277,7 @@ Init ==
     /\ page = [i \in {0, 1} |-> BlankPage]
     /\ last = BlankPage
     /\ st = "new"
+    /\ ok = TRUE
     /\ signed = {}
     /\ exports = {}
     /\ lastExport = NoExport
@@ -257,6 +294,7 @@ Step ==
     \/ \E e \in exports : Import(e)
     \/ Update
     \/ StatePageCut
+    \/ StatePageWrite
 
 Spec == Init /\ [][Step]_vars
 
@@ -273,7 +311,7 @@ Slashable(x, y) ==
 Safe == \A x, y \in signed : ~Slashable(x, y)
 
 (* Why it is safe: a key that signs has a record above everything it ever signed. *)
-SigningCovers == st = "signing" /\ Readable => Covers(Latest, signed)
+SigningCovers == Checked = "signing" /\ Readable => Covers(Latest, signed)
 
 (* load_mark reads the last copy a write completed, once one has. *)
 LastRead == last.kind = "valid" => Readable /\ Latest = last
@@ -281,6 +319,7 @@ LastRead == last.kind = "valid" => Readable /\ Latest = last
 TypeOK ==
     /\ \A i \in {0, 1} : page[i].kind \in {"blank", "bad", "valid"}
     /\ st \in States
+    /\ ok \in BOOLEAN
     /\ install \in 0..MaxInstall
     /\ started \in BOOLEAN
     /\ exported \in BOOLEAN
@@ -289,7 +328,7 @@ TypeOK ==
    with two votes and a block behind it, so the model is not safe by doing nothing. *)
 NotReached ==
     ~(/\ install = MaxInstall
-      /\ st = "signing"
+      /\ Checked = "signing"
       /\ Cardinality({x \in signed : IsVote(x)}) >= 2
       /\ \E x \in signed : ~IsVote(x))
 

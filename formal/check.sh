@@ -38,7 +38,7 @@ check() {
 }
 
 check Record.cfg "Model checking completed. No error has been found."
-for fault in target_below no_source sign_first one_copy first_copy unchecked_states; do
+for fault in target_below no_source sign_first one_copy first_copy unchecked_sign unchecked_states; do
     check "fault-$fault.cfg" "Invariant Safe is violated"
 done
 check reach.cfg "Invariant NotReached is violated"

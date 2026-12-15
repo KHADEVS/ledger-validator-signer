@@ -16,6 +16,7 @@ It needs Java 11 or later. It fetches TLC 1.7.4 (`tla2tools.jar`) once and check
 | `fault-sign_first.cfg` | the signature before the record is written | two slashable messages |
 | `fault-one_copy.cfg` | one copy of the record, written over | two slashable messages |
 | `fault-first_copy.cfg` | the first valid copy read, not the latest | two slashable messages |
+| `fault-unchecked_sign.cfg` | a duty signed on the key's state without the check of the page of states | two slashable messages |
 | `fault-unchecked_states.cfg` | the key states without their checksum, as in commit `24883a8` | two slashable messages |
 | `reach.cfg` | the code | a run where the key signs again after an update, with votes and a block behind it |
 
