@@ -7,6 +7,7 @@ publish = false
 # The reference code: leanEthereum/leanVM at bd4218f.
 [dependencies]
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "bd4218f781fdc46e7eab227d458946c710bd1bdf" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "bd4218f781fdc46e7eab227d458946c710bd1bdf", features = ["std"] }
 lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "bd4218f781fdc46e7eab227d458946c710bd1bdf" }
 
 [profile.release]

@@ -1,0 +1,38 @@
+The full leanXMSS key, all 2^32 leaves, built by `xmss-host full` (pq/host) with the test seed
+0707...07, on the 16 threads of a Ryzen 7 5700X (8 cores), in WSL 2, at the lowest priority
+(nice 19). Other test jobs ran beside it at times, at a higher priority. The computer slept from
+21:00 to 23:27 during the run; the times below are the program's own clock, which did not count
+the sleep (/usr/bin/time's wall clock did).
+
+The 2^22 nodes 2^10 leaves up are built in parallel, each from its 1,024 leaves, and written to a
+file as they are made. Then the levels above, the key loaded with lean_xmss's from_cache_bytes, and
+64 signatures by lean_xmss::sign at leaves spread evenly from leaf 0 to leaf 2^32 - 1, each checked
+with lean_xmss::verify against the public key.
+
+2026-12-14 20:49:17 start
+0 nodes already in /mnt/e/claude-build/lvs-devnet/fullkey-nodes.bin
+262144 of 4194304 nodes, 953 s for this run, about 14290 s left
+524288 of 4194304 nodes, 1962 s for this run, about 13732 s left
+786432 of 4194304 nodes, 2935 s for this run, about 12716 s left
+1048576 of 4194304 nodes, 3910 s for this run, about 11730 s left
+1310720 of 4194304 nodes, 4843 s for this run, about 10655 s left
+1572864 of 4194304 nodes, 5757 s for this run, about 9595 s left
+1835008 of 4194304 nodes, 6670 s for this run, about 8575 s left
+2097152 of 4194304 nodes, 7596 s for this run, about 7596 s left
+2359296 of 4194304 nodes, 8521 s for this run, about 6628 s left
+2621440 of 4194304 nodes, 9438 s for this run, about 5663 s left
+2883584 of 4194304 nodes, 10355 s for this run, about 4707 s left
+3145728 of 4194304 nodes, 11315 s for this run, about 3772 s left
+3407872 of 4194304 nodes, 12287 s for this run, about 2836 s left
+3670016 of 4194304 nodes, 13262 s for this run, about 1895 s left
+3932160 of 4194304 nodes, 14235 s for this run, about 949 s left
+4194304 of 4194304 nodes, 15200 s for this run, about 0 s left
+root 759fd74503ba5cdb6816615a76bbb93708fa pk 759fd74503ba5cdb6816615a76bbb93708fa7911e895320adc42d099df2f69c51fdb2c79 lower 15200 s upper 1.1 s load 1.0 s signatures 64/64 verify
+	Command being timed: "nice -n 19 /root/xmss-host-fullkey full 0707070707070707070707070707070707070707070707070707070707070707 /mnt/e/claude-build/lvs-devnet/fullkey-nodes.bin"
+	User time (seconds): 234748.18
+	System time (seconds): 397.97
+	Percent of CPU this job got: 953%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 6:50:59
+	Maximum resident set size (kbytes): 507380
+	Exit status: 0
+2026-12-15 03:40:16 done: exit 0

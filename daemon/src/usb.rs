@@ -21,7 +21,8 @@ const LEDGER: u16 = 0x2C97;
 const COMMANDS: u16 = 0xFFA0;
 const TAG: u8 = 0x05;
 const REPORT: usize = 64;
-/// A command that asks on the screen is answered when a button is pressed.
+/// The longest wait for an answer: a command that asks on the screen is answered when a button
+/// is pressed. `device.rs` gives each command its own wait, up to this.
 const PATIENCE: Duration = Duration::from_secs(180);
 
 /// The app is built for the Nano S Plus only. No other Ledger is opened, so none can be sent a
@@ -151,7 +152,9 @@ fn exchange(
     let deadline = Instant::now() + patience;
     let mut answer = Answer::on(channel);
     loop {
-        if let Some(report) = device.get(Duration::from_secs(1))? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let wait = left.clamp(Duration::from_millis(1), Duration::from_secs(1));
+        if let Some(report) = device.get(wait)? {
             if answer.take(&report)? {
                 return Ok(answer.into_bytes());
             }
@@ -164,8 +167,8 @@ fn exchange(
     }
 }
 
-/// Finds the Nano S Plus and opens it.
-fn open_nano_s_plus(api: &mut HidApi) -> io::Result<Box<dyn Hid>> {
+/// The paths of the Nano S Plus devices plugged in: of the interface that takes commands.
+fn nano_s_plus_paths(api: &mut HidApi) -> io::Result<Vec<std::ffi::CString>> {
     api.refresh_devices().map_err(failed)?;
     let mut paths: Vec<_> = api
         .device_list()
@@ -175,16 +178,49 @@ fn open_nano_s_plus(api: &mut HidApi) -> io::Result<Box<dyn Hid>> {
         .collect();
     paths.sort();
     paths.dedup();
-    match paths.as_slice() {
-        [] => Err(io::Error::new(
+    Ok(paths)
+}
+
+/// The paths of the Nano S Plus devices plugged in, as `--device usb:PATH` takes them.
+pub fn list() -> io::Result<Vec<String>> {
+    let mut api = HidApi::new().map_err(failed)?;
+    Ok(nano_s_plus_paths(&mut api)?
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// Which of `paths` to open: the one `wanted` names, or the only one. A daemon holds one device,
+/// and never sends anything to another: another daemon may hold it.
+fn choose<'a>(paths: &'a [String], wanted: Option<&str>) -> io::Result<&'a String> {
+    match (wanted, paths) {
+        (Some(wanted), _) => paths.iter().find(|p| p.as_str() == wanted).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no Ledger Nano S Plus is plugged in at {wanted}: --list-devices gives the paths"),
+            )
+        }),
+        (None, []) => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no Ledger Nano S Plus is plugged in",
         )),
-        [path] => Ok(Box::new(api.open_path(path).map_err(failed)?)),
-        _ => Err(io::Error::other(
-            "more than one Ledger Nano S Plus is plugged in: a daemon holds one device",
+        (None, [path]) => Ok(path),
+        (None, _) => Err(io::Error::other(
+            "more than one Ledger Nano S Plus is plugged in: a daemon holds one device, name it with --device usb:PATH (--list-devices gives the paths)",
         )),
     }
+}
+
+/// Finds the Nano S Plus, the one at `wanted` if given, and opens it.
+fn open_nano_s_plus(api: &mut HidApi, wanted: Option<&str>) -> io::Result<Box<dyn Hid>> {
+    let paths = nano_s_plus_paths(api)?;
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let chosen = choose(&names, wanted)?;
+    let at = names.iter().position(|n| n == chosen).expect("one of them");
+    Ok(Box::new(api.open_path(&paths[at]).map_err(failed)?))
 }
 
 /// A channel the last run of the daemon is unlikely to have ended on: what that run left
@@ -206,10 +242,11 @@ pub struct Usb {
 }
 
 impl Usb {
-    pub fn new() -> io::Result<Self> {
+    /// The Nano S Plus at `wanted`, or the only one plugged in.
+    pub fn new(wanted: Option<String>) -> io::Result<Self> {
         let mut api = HidApi::new().map_err(failed)?;
         Ok(Self::with(
-            Box::new(move || open_nano_s_plus(&mut api)),
+            Box::new(move || open_nano_s_plus(&mut api, wanted.as_deref())),
             PATIENCE,
         ))
     }
@@ -233,8 +270,16 @@ impl Usb {
         Ok(())
     }
 
-    /// Sends one command and returns its answer, status word included.
+    /// Sends one command and returns its answer, status word included, waiting as long as the
+    /// transport's own patience.
+    #[cfg(test)]
     pub fn exchange(&mut self, command: &[u8]) -> io::Result<Vec<u8>> {
+        self.exchange_within(command, self.patience)
+    }
+
+    /// Sends one command and returns its answer, status word included, waiting for it for as long
+    /// as `patience` at most, and never longer than the transport's own patience.
+    pub fn exchange_within(&mut self, command: &[u8], patience: Duration) -> io::Result<Vec<u8>> {
         self.attach()?;
         self.channel = self.channel.wrapping_add(1);
         // The device is put back only if it answered. Unplugged, or silent, it is let go and
@@ -243,7 +288,12 @@ impl Usb {
             .device
             .take()
             .ok_or_else(|| io::Error::other("the device is not open"))?;
-        let answer = exchange(device.as_ref(), self.channel, command, self.patience)?;
+        let answer = exchange(
+            device.as_ref(),
+            self.channel,
+            command,
+            patience.min(self.patience),
+        )?;
         self.device = Some(device);
         Ok(answer)
     }
@@ -268,6 +318,9 @@ pub mod fake {
         pub plugged: bool,
         pub locked: bool,
         pub app_open: bool,
+        /// The app is opening or closing: a command that comes now gets no answer, as on the
+        /// chip.
+        pub switching: bool,
         /// The public key number 0 of this device.
         pub key: Vec<u8>,
         /// The commands that reached the app, and the channel each came on.
@@ -287,6 +340,9 @@ pub mod fake {
 
         /// A whole command arrived.
         fn command(&mut self, command: Vec<u8>) {
+            if self.switching {
+                return;
+            }
             let answer = if self.owed.is_some() {
                 vec![0x69, 0x01]
             } else if self.locked {
@@ -330,6 +386,7 @@ pub mod fake {
                 plugged: true,
                 locked: false,
                 app_open: true,
+                switching: false,
                 key: key.to_vec(),
                 seen: Vec::new(),
                 channel: 0,
@@ -363,6 +420,11 @@ pub mod fake {
 
         /// The transport over this device. It stops waiting for an answer at once.
         pub fn usb(&self) -> Usb {
+            self.usb_within(Duration::ZERO)
+        }
+
+        /// The transport over this device, waiting for an answer for as long as `patience`.
+        pub fn usb_within(&self, patience: Duration) -> Usb {
             let fake = self.clone();
             let open: Open = Box::new(move || {
                 if fake.0.borrow().plugged {
@@ -374,7 +436,7 @@ pub mod fake {
                     ))
                 }
             });
-            Usb::with(open, Duration::ZERO)
+            Usb::with(open, patience)
         }
     }
 
@@ -398,12 +460,17 @@ pub mod fake {
             Ok(())
         }
 
-        fn get(&self, _wait: Duration) -> io::Result<Option<Vec<u8>>> {
+        fn get(&self, wait: Duration) -> io::Result<Option<Vec<u8>>> {
             let mut state = self.0.borrow_mut();
             if !state.plugged {
                 return Err(io::Error::other("unplugged"));
             }
-            Ok(state.out.pop_front().map(|report| report.to_vec()))
+            let report = state.out.pop_front().map(|report| report.to_vec());
+            if report.is_none() {
+                // Nothing to read: the wait a real device would make, short.
+                std::thread::sleep(wait.min(Duration::from_millis(5)));
+            }
+            Ok(report)
         }
     }
 }
@@ -423,6 +490,26 @@ mod tests {
             assert_eq!(whole, at == reports.len() - 1);
         }
         answer.into_bytes()
+    }
+
+    #[test]
+    fn the_device_is_the_one_named_or_the_only_one() {
+        let one = vec!["a".to_owned()];
+        let two = vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(choose(&one, None).unwrap(), "a");
+        assert_eq!(choose(&two, Some("b")).unwrap(), "b");
+        assert!(choose(&two, None)
+            .unwrap_err()
+            .to_string()
+            .contains("--device usb:PATH"));
+        assert!(choose(&two, Some("c"))
+            .unwrap_err()
+            .to_string()
+            .contains("no Ledger Nano S Plus is plugged in at c"));
+        assert!(choose(&[], None)
+            .unwrap_err()
+            .to_string()
+            .contains("no Ledger Nano S Plus is plugged in"));
     }
 
     #[test]

@@ -1,0 +1,162 @@
+19:22:39 XMSS Bench 0.0.4 on the Nano S Plus: bench 30
+test key loaded: public key 70b9459d2a092e08443054ef8609f0f42c413a444abd67fd44c62dbdd0c6f41983e0ac70, leaves 0..1023
+record: no leaf yet
+Keccak-f[1600], compact loop:  1173.2 us a permutation
+Keccak-f[1600], XKCP assembly:   295.7 us a permutation
+ok   both implementations reach the same state
+
+compact loop, every chain:
+leaf    1  c  125670  device  282.0 ms (start  9.1, finish  201.0, out  71.8, 1314 bytes)  host search   7.7 ms  start to end  329.9 ms  verifies, same as the reference signer
+leaf    2  c   50185  device  281.9 ms (start  8.8, finish  201.3, out  71.7, 1314 bytes)  host search   4.1 ms  start to end  292.7 ms  verifies, same as the reference signer
+leaf    3  c  107017  device  282.0 ms (start  8.9, finish  201.3, out  71.8, 1314 bytes)  host search   6.3 ms  start to end  291.9 ms  verifies, same as the reference signer
+leaf    4  c  180926  device  282.7 ms (start 10.1, finish  200.8, out  71.7, 1314 bytes)  host search  10.4 ms  start to end  299.0 ms  verifies, same as the reference signer
+leaf    5  c   40816  device  281.4 ms (start  8.7, finish  200.9, out  71.7, 1314 bytes)  host search   3.4 ms  start to end  291.5 ms  verifies, same as the reference signer
+leaf    6  c  154107  device  282.3 ms (start  9.3, finish  201.1, out  71.9, 1314 bytes)  host search  10.9 ms  start to end  307.1 ms  verifies, same as the reference signer
+leaf    7  c  109069  device  281.8 ms (start  9.1, finish  201.0, out  71.7, 1314 bytes)  host search   7.0 ms  start to end  295.1 ms  verifies, same as the reference signer
+leaf    8  c 1030068  device  282.1 ms (start  8.9, finish  201.5, out  71.7, 1314 bytes)  host search  51.5 ms  start to end  336.7 ms  verifies, same as the reference signer
+leaf    9  c   18530  device  281.9 ms (start  9.5, finish  200.7, out  71.8, 1314 bytes)  host search   3.1 ms  start to end  295.3 ms  verifies, same as the reference signer
+leaf   10  c  102942  device  281.7 ms (start  9.2, finish  200.7, out  71.7, 1314 bytes)  host search   7.6 ms  start to end  299.1 ms  verifies, same as the reference signer
+leaf   11  c  143439  device  282.5 ms (start  9.4, finish  201.4, out  71.8, 1314 bytes)  host search   9.6 ms  start to end  295.2 ms  verifies, same as the reference signer
+leaf   12  c   17741  device  282.0 ms (start  8.8, finish  201.4, out  71.8, 1314 bytes)  host search   3.3 ms  start to end  299.8 ms  verifies, same as the reference signer
+leaf   13  c   83278  device  282.6 ms (start  8.9, finish  201.1, out  72.7, 1314 bytes)  host search   6.9 ms  start to end  301.8 ms  verifies, same as the reference signer
+leaf   14  c   17067  device  282.0 ms (start  8.8, finish  201.4, out  71.8, 1314 bytes)  host search   3.1 ms  start to end  288.7 ms  verifies, same as the reference signer
+leaf   15  c   22875  device  282.1 ms (start  9.4, finish  201.0, out  71.7, 1314 bytes)  host search   3.5 ms  start to end  297.2 ms  verifies, same as the reference signer
+leaf   16  c   25789  device  282.2 ms (start  9.2, finish  201.3, out  71.8, 1314 bytes)  host search   2.9 ms  start to end  288.0 ms  verifies, same as the reference signer
+leaf   17  c   88862  device  281.7 ms (start  8.8, finish  201.2, out  71.8, 1314 bytes)  host search   6.5 ms  start to end  298.8 ms  verifies, same as the reference signer
+leaf   18  c   87142  device  282.5 ms (start  9.4, finish  201.4, out  71.8, 1314 bytes)  host search   6.3 ms  start to end  298.3 ms  verifies, same as the reference signer
+leaf   19  c  709327  device  281.2 ms (start  8.7, finish  200.8, out  71.8, 1314 bytes)  host search  33.9 ms  start to end  318.5 ms  verifies, same as the reference signer
+leaf   20  c   17572  device  281.4 ms (start  8.7, finish  201.0, out  71.8, 1314 bytes)  host search   3.5 ms  start to end  311.6 ms  verifies, same as the reference signer
+leaf   21  c   77436  device  281.5 ms (start  8.7, finish  201.1, out  71.7, 1314 bytes)  host search   6.0 ms  start to end  290.5 ms  verifies, same as the reference signer
+leaf   22  c   67976  device  282.6 ms (start  9.5, finish  201.3, out  71.8, 1314 bytes)  host search   6.6 ms  start to end  295.4 ms  verifies, same as the reference signer
+leaf   23  c   15526  device  281.8 ms (start  8.7, finish  201.4, out  71.8, 1314 bytes)  host search   2.7 ms  start to end  287.5 ms  verifies, same as the reference signer
+leaf   24  c   35526  device  282.1 ms (start  8.7, finish  201.5, out  71.8, 1314 bytes)  host search   3.5 ms  start to end  320.6 ms  verifies, same as the reference signer
+leaf   25  c   51076  device  281.4 ms (start  8.6, finish  201.0, out  71.8, 1314 bytes)  host search   3.3 ms  start to end  291.6 ms  verifies, same as the reference signer
+leaf   26  c    4156  device  281.7 ms (start  8.7, finish  201.2, out  71.8, 1314 bytes)  host search   3.1 ms  start to end  288.6 ms  verifies, same as the reference signer
+leaf   27  c  310040  device  281.9 ms (start  9.2, finish  201.0, out  71.6, 1314 bytes)  host search  16.9 ms  start to end  304.1 ms  verifies, same as the reference signer
+leaf   28  c  213270  device  282.0 ms (start  9.4, finish  200.8, out  71.8, 1314 bytes)  host search  13.0 ms  start to end  298.3 ms  verifies, same as the reference signer
+leaf   29  c   44443  device  283.1 ms (start  9.4, finish  200.9, out  72.8, 1314 bytes)  host search   3.4 ms  start to end  289.2 ms  verifies, same as the reference signer
+leaf   30  c   56391  device  283.5 ms (start  9.3, finish  201.5, out  72.7, 1314 bytes)  host search   4.0 ms  start to end  302.2 ms  verifies, same as the reference signer
+
+compact loop, the 3s left out:
+leaf   31  c  482202  device  153.1 ms (start  9.0, finish   98.2, out  45.9,  810 bytes)  host search  26.1 ms  start to end  181.9 ms  verifies, same as the reference signer
+leaf   32  c   37632  device  125.9 ms (start  9.3, finish   79.8, out  36.8,  720 bytes)  host search   3.5 ms  start to end  152.2 ms  verifies, same as the reference signer
+leaf   33  c  464434  device  144.4 ms (start  9.6, finish   90.8, out  43.9,  774 bytes)  host search  25.0 ms  start to end  172.5 ms  verifies, same as the reference signer
+leaf   34  c  118745  device  139.9 ms (start  9.3, finish   86.8, out  43.8,  756 bytes)  host search   6.2 ms  start to end  149.3 ms  verifies, same as the reference signer
+leaf   35  c   99978  device  126.2 ms (start  9.2, finish   80.2, out  36.7,  720 bytes)  host search   8.0 ms  start to end  137.9 ms  verifies, same as the reference signer
+leaf   36  c  178129  device  131.9 ms (start  8.8, finish   84.3, out  38.8,  738 bytes)  host search   9.3 ms  start to end  144.6 ms  verifies, same as the reference signer
+leaf   37  c  322158  device  143.8 ms (start  8.7, finish   91.1, out  44.0,  774 bytes)  host search  14.9 ms  start to end  164.7 ms  verifies, same as the reference signer
+leaf   38  c  180040  device  165.4 ms (start  9.6, finish  109.9, out  45.9,  864 bytes)  host search   9.0 ms  start to end  189.5 ms  verifies, same as the reference signer
+leaf   39  c  121404  device  122.2 ms (start  9.2, finish   76.2, out  36.8,  702 bytes)  host search   6.9 ms  start to end  132.1 ms  verifies, same as the reference signer
+leaf   40  c   95684  device  132.2 ms (start  9.3, finish   84.2, out  38.8,  738 bytes)  host search   6.8 ms  start to end  142.2 ms  verifies, same as the reference signer
+leaf   41  c   13307  device  139.7 ms (start  8.8, finish   87.0, out  43.9,  756 bytes)  host search   3.2 ms  start to end  145.7 ms  verifies, same as the reference signer
+leaf   42  c  293878  device  148.2 ms (start  8.9, finish   95.5, out  43.8,  792 bytes)  host search  16.5 ms  start to end  167.9 ms  verifies, same as the reference signer
+leaf   43  c   54836  device  147.1 ms (start  8.8, finish   94.5, out  43.8,  792 bytes)  host search   3.2 ms  start to end  156.7 ms  verifies, same as the reference signer
+leaf   44  c   93496  device  139.3 ms (start  8.8, finish   86.6, out  43.8,  756 bytes)  host search   6.8 ms  start to end  152.7 ms  verifies, same as the reference signer
+leaf   45  c   37663  device  112.3 ms (start  8.5, finish   69.0, out  34.8,  666 bytes)  host search   3.5 ms  start to end  128.5 ms  verifies, same as the reference signer
+leaf   46  c  167449  device  119.6 ms (start  9.3, finish   73.6, out  36.7,  684 bytes)  host search  10.4 ms  start to end  149.2 ms  verifies, same as the reference signer
+leaf   47  c  195074  device  139.8 ms (start  8.8, finish   87.1, out  43.9,  756 bytes)  host search  10.1 ms  start to end  156.7 ms  verifies, same as the reference signer
+leaf   48  c   81400  device  125.7 ms (start  9.3, finish   79.8, out  36.7,  720 bytes)  host search   6.0 ms  start to end  135.1 ms  verifies, same as the reference signer
+leaf   49  c   68584  device  152.5 ms (start  9.1, finish   97.5, out  45.9,  810 bytes)  host search   5.8 ms  start to end  167.0 ms  verifies, same as the reference signer
+leaf   50  c   47854  device  118.7 ms (start  9.2, finish   72.7, out  36.9,  684 bytes)  host search   3.3 ms  start to end  138.1 ms  verifies, same as the reference signer
+leaf   51  c  115901  device  131.7 ms (start  9.0, finish   82.8, out  39.9,  738 bytes)  host search   6.4 ms  start to end  148.0 ms  verifies, same as the reference signer
+leaf   52  c   76469  device  122.9 ms (start  8.9, finish   76.3, out  37.8,  702 bytes)  host search   6.8 ms  start to end  149.7 ms  verifies, same as the reference signer
+leaf   53  c  148237  device  143.9 ms (start  8.5, finish   91.5, out  43.9,  774 bytes)  host search   9.3 ms  start to end  159.6 ms  verifies, same as the reference signer
+leaf   54  c  217251  device  153.0 ms (start  9.5, finish   97.6, out  45.9,  810 bytes)  host search  13.1 ms  start to end  169.4 ms  verifies, same as the reference signer
+leaf   55  c   16209  device  156.0 ms (start  8.6, finish  101.6, out  45.8,  828 bytes)  host search   3.8 ms  start to end  163.6 ms  verifies, same as the reference signer
+leaf   56  c  140502  device  152.8 ms (start  8.6, finish   98.4, out  45.8,  810 bytes)  host search   9.7 ms  start to end  168.5 ms  verifies, same as the reference signer
+leaf   57  c  180817  device  118.2 ms (start  9.5, finish   72.0, out  36.8,  684 bytes)  host search  10.2 ms  start to end  141.3 ms  verifies, same as the reference signer
+leaf   58  c     271  device  139.0 ms (start  9.3, finish   85.8, out  43.9,  756 bytes)  host search   2.6 ms  start to end  148.3 ms  verifies, same as the reference signer
+leaf   59  c    4885  device  121.9 ms (start  8.6, finish   76.4, out  36.9,  702 bytes)  host search   2.7 ms  start to end  131.5 ms  verifies, same as the reference signer
+leaf   60  c  331135  device  139.5 ms (start  9.0, finish   86.7, out  43.9,  756 bytes)  host search  19.0 ms  start to end  167.9 ms  verifies, same as the reference signer
+
+XKCP assembly, every chain:
+leaf   61  c   74877  device  143.9 ms (start  8.0, finish   63.9, out  71.9, 1314 bytes)  host search   6.0 ms  start to end  171.9 ms  verifies, same as the reference signer
+leaf   62  c  290939  device  144.5 ms (start  8.6, finish   64.0, out  72.0, 1314 bytes)  host search  15.7 ms  start to end  170.4 ms  verifies, same as the reference signer
+leaf   63  c  114682  device  143.4 ms (start  7.9, finish   63.7, out  71.9, 1314 bytes)  host search   6.8 ms  start to end  164.8 ms  verifies, same as the reference signer
+leaf   64  c  160022  device  143.2 ms (start  7.6, finish   63.9, out  71.7, 1314 bytes)  host search   9.9 ms  start to end  161.5 ms  verifies, same as the reference signer
+leaf   65  c   52954  device  143.9 ms (start  8.4, finish   63.6, out  71.8, 1314 bytes)  host search   3.5 ms  start to end  150.3 ms  verifies, same as the reference signer
+leaf   66  c   12531  device  144.1 ms (start  8.3, finish   64.0, out  71.8, 1314 bytes)  host search   2.6 ms  start to end  149.3 ms  verifies, same as the reference signer
+leaf   67  c    1420  device  143.9 ms (start  8.4, finish   63.6, out  71.8, 1314 bytes)  host search   2.7 ms  start to end  149.3 ms  verifies, same as the reference signer
+leaf   68  c   60207  device  144.8 ms (start  7.8, finish   64.2, out  72.8, 1314 bytes)  host search   3.5 ms  start to end  161.8 ms  verifies, same as the reference signer
+leaf   69  c   44580  device  144.5 ms (start  8.4, finish   64.2, out  71.9, 1314 bytes)  host search   3.5 ms  start to end  151.2 ms  verifies, same as the reference signer
+leaf   70  c  293152  device  144.4 ms (start  8.1, finish   64.5, out  71.7, 1314 bytes)  host search  16.5 ms  start to end  169.0 ms  verifies, same as the reference signer
+leaf   71  c   55300  device  143.7 ms (start  7.7, finish   64.2, out  71.8, 1314 bytes)  host search   3.9 ms  start to end  163.6 ms  verifies, same as the reference signer
+leaf   72  c  152109  device  143.6 ms (start  7.7, finish   64.1, out  71.8, 1314 bytes)  host search   8.4 ms  start to end  161.6 ms  verifies, same as the reference signer
+leaf   73  c   59463  device  144.0 ms (start  8.1, finish   64.1, out  71.8, 1314 bytes)  host search   3.1 ms  start to end  163.1 ms  verifies, same as the reference signer
+leaf   74  c   52185  device  144.9 ms (start  8.3, finish   63.7, out  72.8, 1314 bytes)  host search   3.3 ms  start to end  151.2 ms  verifies, same as the reference signer
+leaf   75  c   98369  device  143.7 ms (start  8.1, finish   63.8, out  71.8, 1314 bytes)  host search   5.9 ms  start to end  153.1 ms  verifies, same as the reference signer
+leaf   76  c   16280  device  143.7 ms (start  8.0, finish   63.7, out  71.9, 1314 bytes)  host search   3.6 ms  start to end  154.0 ms  verifies, same as the reference signer
+leaf   77  c  114506  device  144.2 ms (start  8.1, finish   64.3, out  71.8, 1314 bytes)  host search   7.4 ms  start to end  165.0 ms  verifies, same as the reference signer
+leaf   78  c  119488  device  144.1 ms (start  8.1, finish   64.2, out  71.8, 1314 bytes)  host search   7.6 ms  start to end  159.0 ms  verifies, same as the reference signer
+leaf   79  c   23572  device  143.3 ms (start  7.6, finish   63.9, out  71.8, 1314 bytes)  host search   3.6 ms  start to end  150.5 ms  verifies, same as the reference signer
+leaf   80  c   90289  device  144.1 ms (start  8.4, finish   63.9, out  71.8, 1314 bytes)  host search   6.9 ms  start to end  161.2 ms  verifies, same as the reference signer
+leaf   81  c   12846  device  144.4 ms (start  8.3, finish   64.4, out  71.8, 1314 bytes)  host search   2.6 ms  start to end  154.1 ms  verifies, same as the reference signer
+leaf   82  c   59455  device  143.7 ms (start  7.7, finish   64.1, out  71.9, 1314 bytes)  host search   2.8 ms  start to end  149.7 ms  verifies, same as the reference signer
+leaf   83  c  319858  device  143.2 ms (start  7.9, finish   63.6, out  71.8, 1314 bytes)  host search  16.7 ms  start to end  165.7 ms  verifies, same as the reference signer
+leaf   84  c   21193  device  143.7 ms (start  7.5, finish   64.3, out  71.9, 1314 bytes)  host search   3.4 ms  start to end  150.5 ms  verifies, same as the reference signer
+leaf   85  c   53526  device  143.1 ms (start  7.7, finish   63.5, out  71.9, 1314 bytes)  host search   3.6 ms  start to end  159.7 ms  verifies, same as the reference signer
+leaf   86  c  155291  device  144.2 ms (start  8.3, finish   64.0, out  71.9, 1314 bytes)  host search   8.8 ms  start to end  159.3 ms  verifies, same as the reference signer
+leaf   87  c   32837  device  144.0 ms (start  7.9, finish   64.5, out  71.7, 1314 bytes)  host search   2.6 ms  start to end  152.7 ms  verifies, same as the reference signer
+leaf   88  c  100399  device  144.7 ms (start  7.7, finish   64.2, out  72.8, 1314 bytes)  host search   6.6 ms  start to end  179.6 ms  verifies, same as the reference signer
+leaf   89  c   40326  device  144.1 ms (start  8.0, finish   64.3, out  71.8, 1314 bytes)  host search   3.5 ms  start to end  153.9 ms  verifies, same as the reference signer
+leaf   90  c   72767  device  143.1 ms (start  7.6, finish   63.9, out  71.7, 1314 bytes)  host search   6.3 ms  start to end  152.6 ms  verifies, same as the reference signer
+
+XKCP assembly, the 3s left out:
+leaf   91  c  159800  device   84.3 ms (start  7.8, finish   32.4, out  44.0,  774 bytes)  host search   9.5 ms  start to end  180.9 ms  admissible c below 2^21: 15  verifies, same as the reference signer
+leaf   92  c   47868  device   88.7 ms (start  8.1, finish   34.8, out  45.8,  828 bytes)  host search   2.6 ms  start to end  200.1 ms  admissible c below 2^21: 8  verifies, same as the reference signer
+leaf   93  c  147527  device   66.2 ms (start  7.6, finish   23.7, out  34.9,  648 bytes)  host search   8.8 ms  start to end  154.5 ms  admissible c below 2^21: 21  verifies, same as the reference signer
+leaf   94  c   54201  device   84.7 ms (start  8.2, finish   32.6, out  44.0,  792 bytes)  host search   3.4 ms  start to end   95.0 ms  verifies, same as the reference signer
+leaf   95  c  382245  device   89.5 ms (start  7.7, finish   36.1, out  45.7,  846 bytes)  host search  19.4 ms  start to end  111.6 ms  verifies, same as the reference signer
+leaf   96  c  127882  device   84.4 ms (start  8.1, finish   32.4, out  43.9,  774 bytes)  host search   7.2 ms  start to end   95.1 ms  verifies, same as the reference signer
+leaf   97  c  453714  device   73.5 ms (start  7.8, finish   28.7, out  36.9,  720 bytes)  host search  26.1 ms  start to end  105.7 ms  verifies, same as the reference signer
+leaf   98  c  239615  device   84.0 ms (start  8.2, finish   31.9, out  43.9,  774 bytes)  host search  13.5 ms  start to end  107.2 ms  verifies, same as the reference signer
+leaf   99  c     496  device   67.3 ms (start  7.9, finish   24.4, out  35.0,  666 bytes)  host search   2.6 ms  start to end   76.8 ms  verifies, same as the reference signer
+leaf  100  c  109696  device   84.0 ms (start  7.6, finish   32.4, out  43.9,  774 bytes)  host search   6.9 ms  start to end   94.6 ms  verifies, same as the reference signer
+leaf  101  c   24782  device   76.8 ms (start  8.2, finish   29.8, out  38.8,  738 bytes)  host search   2.6 ms  start to end   91.2 ms  verifies, same as the reference signer
+leaf  102  c  527637  device   76.7 ms (start  8.3, finish   29.5, out  38.9,  738 bytes)  host search  28.0 ms  start to end  107.3 ms  verifies, same as the reference signer
+leaf  103  c  197105  device   76.0 ms (start  7.6, finish   29.5, out  38.8,  738 bytes)  host search  11.2 ms  start to end   90.6 ms  verifies, same as the reference signer
+leaf  104  c   60659  device   84.4 ms (start  8.0, finish   32.6, out  43.7,  792 bytes)  host search   3.3 ms  start to end   91.0 ms  verifies, same as the reference signer
+leaf  105  c   46025  device   83.2 ms (start  7.9, finish   31.2, out  44.0,  756 bytes)  host search   2.9 ms  start to end   92.9 ms  verifies, same as the reference signer
+leaf  106  c   50317  device   70.2 ms (start  7.8, finish   25.6, out  36.8,  684 bytes)  host search   2.9 ms  start to end   76.8 ms  verifies, same as the reference signer
+leaf  107  c   61624  device   83.0 ms (start  8.0, finish   31.2, out  43.9,  756 bytes)  host search   2.7 ms  start to end  103.9 ms  verifies, same as the reference signer
+leaf  108  c   30663  device   87.5 ms (start  7.8, finish   33.9, out  45.9,  810 bytes)  host search   3.8 ms  start to end   97.7 ms  verifies, same as the reference signer
+leaf  109  c  285607  device   73.4 ms (start  7.7, finish   28.8, out  36.9,  720 bytes)  host search  15.3 ms  start to end   94.5 ms  verifies, same as the reference signer
+leaf  110  c   54128  device   83.8 ms (start  7.6, finish   32.1, out  44.0,  774 bytes)  host search   3.3 ms  start to end   90.7 ms  verifies, same as the reference signer
+leaf  111  c   57932  device   85.0 ms (start  7.8, finish   33.2, out  44.0,  792 bytes)  host search   2.7 ms  start to end   90.8 ms  verifies, same as the reference signer
+leaf  112  c   37967  device   74.2 ms (start  8.2, finish   29.2, out  36.9,  720 bytes)  host search   3.2 ms  start to end   83.2 ms  verifies, same as the reference signer
+leaf  113  c   37851  device   76.7 ms (start  8.2, finish   29.8, out  38.8,  738 bytes)  host search   4.3 ms  start to end   85.1 ms  verifies, same as the reference signer
+leaf  114  c    7471  device   83.2 ms (start  7.9, finish   31.4, out  43.9,  756 bytes)  host search   3.8 ms  start to end  103.9 ms  verifies, same as the reference signer
+leaf  115  c   58995  device   90.2 ms (start  8.4, finish   35.9, out  45.8,  846 bytes)  host search   3.5 ms  start to end   97.3 ms  verifies, same as the reference signer
+leaf  116  c   91917  device   85.1 ms (start  8.1, finish   33.1, out  44.0,  792 bytes)  host search   6.9 ms  start to end   99.1 ms  verifies, same as the reference signer
+leaf  117  c  267498  device   72.3 ms (start  8.6, finish   26.9, out  36.9,  702 bytes)  host search  18.0 ms  start to end  109.4 ms  verifies, same as the reference signer
+leaf  118  c   75286  device   71.4 ms (start  7.6, finish   26.8, out  36.9,  702 bytes)  host search   5.9 ms  start to end   82.6 ms  verifies, same as the reference signer
+leaf  119  c  454988  device   72.3 ms (start  7.8, finish   27.5, out  37.0,  702 bytes)  host search  21.9 ms  start to end  100.8 ms  verifies, same as the reference signer
+leaf  120  c   64296  device   77.7 ms (start  8.6, finish   30.2, out  38.9,  738 bytes)  host search   3.1 ms  start to end   84.4 ms  verifies, same as the reference signer
+ok   refuses another message at the last leaf signed (at the start, before R_0): 0x6986
+ok   refuses a leaf below the last leaf signed (at the start): 0x6986
+ok   starts a new leaf: 0x9000
+ok   refuses a second message at a leaf only started (no R_0 for it): 0x6986
+ok   starts the same message again at that leaf, same R_0: 0x9000
+ok   refuses a c whose digest is not a codeword: 0x6a80
+ok   refuses a c of 2^21: 0x6a84
+ok   refuses a FINISH that is neither every chain nor the 3s left out: 0x6b00
+ok   signs at the least c, the 3s left out: 0x9000
+ok   gives the same signature for the same c again (a lost answer): 0x9000
+ok   with every chain, gives the chain ends the host put back: 0x9000
+ok   refuses another admissible c (471758) at a leaf signed: 0x6986
+ok   after a new start of the same message, the same c only: 0x9000
+ok   refuses the same public key with another SK.prf: 0x6984
+ok   refuses the same public key with another seed: 0x6984
+ok   refuses to load another key: 0x6984
+ok   loads its own key again: 0x9000
+VRF slot     0:    6.0 ms  verifies, same as the reference
+VRF slot   511:   46.0 ms  verifies, same as the reference
+VRF slot  1023:   86.0 ms  verifies, same as the reference
+VRF slot  1724:   59.8 ms  verifies, same as the reference
+
+120 signatures, 0 not verified or not the reference's
+compact loop, every chain: device median 282.0 ms (min 281.2, max 283.5), start 9.0, finish 201.1, out 71.8 ms (1314 bytes); host search median 6.2 ms, max 51.5; start to end median 297.7 ms
+compact loop, the 3s left out: device median 139.4 ms (min 112.3, max 165.4), start 9.0, finish 86.7, out 43.8 ms (756 bytes); host search median 6.9 ms, max 26.1; start to end median 151.0 ms
+XKCP assembly, every chain: device median 144.0 ms (min 143.1, max 144.9), start 8.0, finish 64.0, out 71.8 ms (1314 bytes); host search median 3.8 ms, max 16.7; start to end median 159.2 ms
+XKCP assembly, the 3s left out: device median 83.1 ms (min 66.2, max 90.2), start 7.9, finish 31.2, out 43.8 ms (756 bytes); host search median 4.1 ms, max 28.0; start to end median 95.0 ms
+19:23:11 done: exit 0

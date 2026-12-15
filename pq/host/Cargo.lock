@@ -27,6 +27,7 @@ dependencies = [
 name = "xmss-host"
 version = "0.1.0"
 dependencies = [
+ "keccak256",
  "lean_vrf",
  "lean_xmss",
 ]

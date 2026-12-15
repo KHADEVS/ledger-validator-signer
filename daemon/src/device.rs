@@ -3,6 +3,7 @@
 use crate::usb::Usb;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 pub const OK: u16 = 0x9000;
 pub const SLASHABLE: u16 = 0xB101;
@@ -48,6 +49,28 @@ pub const EXPORT_RECORD: u8 = 0x36;
 pub const IMPORT_RECORD: u8 = 0x37;
 /// The app refuses the duty as written: here, an envelope of another builder's payload.
 pub const BAD_DUTY: u16 = 0xB105;
+
+/// How long an answer is waited for. On the chip, a command that comes while the app opens or
+/// closes is lost: the device never answers it. Waiting three minutes for it held every duty
+/// behind it for three minutes.
+///
+/// The OS answers which app is open at once: two seconds.
+const OS_PATIENCE: Duration = Duration::from_secs(2);
+/// A command signed or answered without a press: about a second on the chip, about 7 s when it
+/// derives its key first.
+const DUTY_PATIENCE: Duration = Duration::from_secs(30);
+/// A command that asks on the screen waits for a press, and the app answers no after a minute.
+const SCREEN_PATIENCE: Duration = Duration::from_secs(180);
+
+/// How long the answer to the command `ins` of the app is waited for.
+fn patience(ins: u8) -> Duration {
+    match ins {
+        PUBLIC_KEY | ATTESTATION | BLOCK | AGGREGATION_SLOT | RANDAO | SYNC_MESSAGE
+        | SYNC_SELECTION | BEGIN | BITS | END | REGISTRATION | PAYLOAD_ATTESTATION | ENVELOPE
+        | PREFERENCES => DUTY_PATIENCE,
+        _ => SCREEN_PATIENCE,
+    }
+}
 
 /// The name the OS of the device gives the app.
 const APP: &str = "ETH Validator";
@@ -95,10 +118,17 @@ fn emulator(stream: &mut TcpStream, apdu: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 impl Device {
-    /// `address` is `usb`, or the address of the emulator's port.
+    /// `address` is `usb`, the only Nano S Plus plugged in, `usb:PATH`, the one at that path, or
+    /// the address of the emulator's port.
     pub fn connect(address: &str) -> io::Result<Self> {
-        let link = if address == "usb" {
-            let mut usb = Usb::new()?;
+        let usb = match address {
+            "usb" => Some(None),
+            _ => address
+                .strip_prefix("usb:")
+                .map(|path| Some(path.to_owned())),
+        };
+        let link = if let Some(wanted) = usb {
+            let mut usb = Usb::new(wanted)?;
             usb.attach()?;
             Link::Usb(usb)
         } else {
@@ -111,19 +141,19 @@ impl Device {
         })
     }
 
-    fn opened(&self) -> u64 {
+    pub(crate) fn opened(&self) -> u64 {
         match &self.link {
             Link::Usb(usb) => usb.opened,
             Link::Emulator(_) => 0,
         }
     }
 
-    fn exchange(&mut self, apdu: &[u8]) -> io::Result<(Vec<u8>, u16)> {
+    fn exchange(&mut self, apdu: &[u8], patience: Duration) -> io::Result<(Vec<u8>, u16)> {
         match &mut self.link {
             Link::Emulator(stream) => emulator(stream, apdu)
                 .and_then(with_status)
                 .map_err(|e| io::Error::new(e.kind(), format!("no answer from the device: {e}"))),
-            Link::Usb(usb) => with_status(usb.exchange(apdu)?),
+            Link::Usb(usb) => with_status(usb.exchange_within(apdu, patience)?),
         }
     }
 
@@ -139,7 +169,7 @@ impl Device {
         if !matches!(self.link, Link::Usb(_)) {
             return Ok(());
         }
-        let (answer, status) = self.exchange(&WHICH_APP)?;
+        let (answer, status) = self.exchange(&WHICH_APP, OS_PATIENCE)?;
         if status == WAITING {
             return Err(io::Error::other(
                 "the device waits for a press on its screen, and signs nothing meanwhile",
@@ -174,7 +204,7 @@ impl Device {
             if let Some((which, known)) = self.first_key.clone() {
                 let mut again = vec![0xE0, PUBLIC_KEY, 0, 0, length_of(&which)?];
                 again.extend_from_slice(&which);
-                let (key, status) = self.exchange(&again)?;
+                let (key, status) = self.exchange(&again, DUTY_PATIENCE)?;
                 if status != OK || key != known {
                     return Err(io::Error::other(
                         "this is not the device the daemon started with: restart the daemon",
@@ -186,6 +216,21 @@ impl Device {
         Ok(())
     }
 
+    /// Whether the app is open, asked of the OS alone: nothing goes to the app. Over TCP, always.
+    /// None when the device can't say: locked, waiting for a press, unplugged.
+    pub fn app_open(&mut self) -> Option<bool> {
+        if !matches!(self.link, Link::Usb(_)) {
+            return Some(true);
+        }
+        let (answer, status) = self.exchange(&WHICH_APP, OS_PATIENCE).ok()?;
+        match answer.as_slice() {
+            [1, length, rest @ ..] if status == OK && rest.len() >= usize::from(*length) => {
+                Some(&rest[..usize::from(*length)] == APP.as_bytes())
+            }
+            _ => None,
+        }
+    }
+
     /// Sends one command and returns the answer with its status word.
     pub fn send(&mut self, ins: u8, data: &[u8]) -> io::Result<(Vec<u8>, u16)> {
         let length = length_of(data)?;
@@ -195,12 +240,71 @@ impl Device {
         }
         let mut apdu = vec![0xE0, ins, 0, 0, length];
         apdu.extend_from_slice(data);
-        let (answer, status) = self.exchange(&apdu)?;
+        let (answer, status) = self.exchange(&apdu, patience(ins))?;
         if ins == PUBLIC_KEY && status == OK && self.first_key.is_none() {
             self.first_key = Some((data.to_vec(), answer.clone()));
             self.checked = self.opened();
         }
         Ok((answer, status))
+    }
+}
+
+/// The keys to derive again once the app was closed or the device unplugged. The app derives a key
+/// at its first command after it is opened, which takes the chip about 5.5 s: past the vote's
+/// deadline since Gloas. Done while nothing waits, that first command is not a duty.
+#[derive(Default)]
+pub struct Warm {
+    /// The app was seen closed since the keys were last derived.
+    cold: bool,
+    /// The opening of the USB device the keys were last derived on.
+    opening: u64,
+    /// The keys left to derive, the next one last.
+    left: Vec<u32>,
+}
+
+impl Warm {
+    /// Once the daemon has read every key, at its start.
+    pub fn started(device: &Device) -> Self {
+        Self {
+            cold: false,
+            opening: device.opened(),
+            left: Vec::new(),
+        }
+    }
+
+    /// One step while nothing waits for the device: a key derived, or the OS asked which app is
+    /// open. What it says of a key derived, for the log.
+    pub fn step(&mut self, device: &mut Device, keys: u32) -> Option<String> {
+        if let Some(key) = self.left.pop() {
+            let started = Instant::now();
+            let failed = |why: String| format!("key {key} not derived ahead: {why}");
+            let said = match device.send(PUBLIC_KEY, &key.to_be_bytes()) {
+                Ok((_, OK)) => {
+                    return Some(format!(
+                        "key {key} derived ahead, in {} ms",
+                        started.elapsed().as_millis()
+                    ))
+                }
+                Ok((_, status)) => failed(format!("the device answered {status:04X}")),
+                Err(e) => failed(e.to_string()),
+            };
+            self.left.clear();
+            self.cold = true;
+            return Some(said);
+        }
+        match device.app_open() {
+            Some(false) => self.cold = true,
+            Some(true) => {
+                let opening = device.opened();
+                if self.cold || opening != self.opening {
+                    self.left = (0..keys).rev().collect();
+                    self.cold = false;
+                    self.opening = opening;
+                }
+            }
+            None => {}
+        }
+        None
     }
 }
 
@@ -234,6 +338,119 @@ mod tests {
     fn sent(fake: &Fake, ins: u8) -> usize {
         let state = fake.state();
         state.seen.iter().filter(|(_, c)| c[1] == ins).count()
+    }
+
+    /// What `Warm` says over a few idle steps: of each key it derived.
+    fn idle(warm: &mut Warm, device: &mut Device, keys: u32) -> Vec<String> {
+        (0..keys + 3)
+            .filter_map(|_| warm.step(device, keys))
+            .collect()
+    }
+
+    #[test]
+    fn keys_are_derived_again_after_the_app_was_closed_or_the_device_unplugged() {
+        let fake = Fake::new(&KEY);
+        let mut device = started(&fake);
+        let mut warm = Warm::started(&device);
+        // The app stays open: only the OS is asked.
+        assert!(idle(&mut warm, &mut device, 3).is_empty());
+        assert_eq!(sent(&fake, PUBLIC_KEY), 1);
+        // Closed, then opened again: the three keys, key 0 first, one per step.
+        fake.state().app_open = false;
+        assert_eq!(warm.step(&mut device, 3), None);
+        fake.state().app_open = true;
+        let said = idle(&mut warm, &mut device, 3);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[0].starts_with("key 0 derived ahead"), "{said:?}");
+        assert!(said[2].starts_with("key 2 derived ahead"), "{said:?}");
+        assert!(idle(&mut warm, &mut device, 3).is_empty());
+        // Unplugged, and plugged in again: the same, once the app is open.
+        fake.state().plugged = false;
+        assert_eq!(warm.step(&mut device, 3), None);
+        fake.replug();
+        assert!(idle(&mut warm, &mut device, 3).is_empty());
+        fake.state().app_open = true;
+        let said = idle(&mut warm, &mut device, 3);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(idle(&mut warm, &mut device, 3).is_empty());
+        // A key the device refuses stops the round; the next time the app is seen open, it starts again.
+        fake.state().app_open = false;
+        assert_eq!(warm.step(&mut device, 3), None);
+        fake.state().app_open = true;
+        assert_eq!(warm.step(&mut device, 3), None);
+        fake.state().locked = true;
+        assert!(warm
+            .step(&mut device, 3)
+            .unwrap()
+            .contains("not derived ahead"));
+        fake.state().locked = false;
+        let said = idle(&mut warm, &mut device, 3);
+        assert_eq!(said.len(), 3, "{said:?}");
+    }
+
+    #[test]
+    fn a_command_is_waited_for_as_long_as_its_answer_can_take() {
+        for ins in [
+            PUBLIC_KEY,
+            ATTESTATION,
+            BLOCK,
+            AGGREGATION_SLOT,
+            RANDAO,
+            SYNC_MESSAGE,
+            SYNC_SELECTION,
+            BEGIN,
+            BITS,
+            END,
+            REGISTRATION,
+            PAYLOAD_ATTESTATION,
+            ENVELOPE,
+            PREFERENCES,
+        ] {
+            assert_eq!(patience(ins), DUTY_PATIENCE, "{ins:02X}");
+        }
+        for ins in [
+            ENABLE,
+            EXIT,
+            DEPOSIT,
+            START_KEY,
+            EXPORT_RECORD,
+            IMPORT_RECORD,
+        ] {
+            assert_eq!(patience(ins), SCREEN_PATIENCE, "{ins:02X}");
+        }
+    }
+
+    #[test]
+    fn a_command_lost_while_the_app_opens_holds_the_daemon_for_seconds_only() {
+        // The transport waits up to three minutes, as over USB.
+        let fake = Fake::new(&KEY);
+        let mut device = Device {
+            link: Link::Usb(fake.usb_within(Duration::from_secs(180))),
+            first_key: None,
+            checked: 0,
+        };
+        assert_eq!(
+            device.send(PUBLIC_KEY, &[0; 4]).unwrap(),
+            (KEY.to_vec(), OK)
+        );
+        let mut warm = Warm::started(&device);
+        // The app opens: the question of an idle step is lost, then the one before a duty.
+        fake.state().switching = true;
+        let started = Instant::now();
+        assert_eq!(warm.step(&mut device, 2), None);
+        let refused = device.send(RANDAO, &[1]).unwrap_err().to_string();
+        let took = started.elapsed();
+        assert!(refused.contains("did not answer"), "{refused}");
+        assert!(
+            took >= 2 * OS_PATIENCE && took < 2 * OS_PATIENCE + Duration::from_secs(1),
+            "{took:?}"
+        );
+        // It is open: the next duty is signed, and both keys are derived again.
+        fake.state().switching = false;
+        assert_eq!(device.send(RANDAO, &[1]).unwrap(), (vec![RANDAO; 96], OK));
+        let said = idle(&mut warm, &mut device, 2);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("key 0 derived ahead"), "{said:?}");
     }
 
     #[test]

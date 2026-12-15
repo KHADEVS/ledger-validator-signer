@@ -121,3 +121,40 @@ jobs:
         run: |
           chmod +x daemon-bin/validator-signer-daemon
           DAEMON=$PWD/daemon-bin/validator-signer-daemon /tmp/venv/bin/python tests/spec.py
+
+  # pq/: the host's side of XMSS Bench, on leanVM at the commit its lock file names, as a static
+  # binary for the emulator's container.
+  pq-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Format
+        run: cargo fmt --manifest-path pq/host/Cargo.toml --check
+      - name: Build
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --manifest-path pq/host/Cargo.toml --locked --release --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xmss-host
+          path: pq/host/target/x86_64-unknown-linux-musl/release/xmss-host
+
+  # XMSS Bench in the emulator: every way of signing checked against leanVM's reference code, what
+  # the app must refuse, leanVRF, and its leaf record across a restart on the emulator's saved flash.
+  pq:
+    needs: pq-host
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: ghcr.io/ledgerhq/ledger-app-builder/ledger-app-dev-tools@sha256:a4ac096fe7c9f8c2143fa7b5ab05a03e44a41373eeac46b09a9300b7ae9b68b4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xmss-host
+          path: xmss-host-bin
+      - name: XMSS Bench in the emulator
+        run: |
+          chmod +x xmss-host-bin/xmss-host
+          XMSS_HOST=$PWD/xmss-host-bin/xmss-host BOLOS_SDK=$NANOSP_SDK bash pq/ci.sh

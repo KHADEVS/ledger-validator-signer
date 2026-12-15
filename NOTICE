@@ -11,3 +11,11 @@ Files taken from app-btec:
 Files taken from app-btec and modified:
   Makefile, src/apdu/dispatcher.c, src/handler/get_pk.*, src/ui/menu_bagl.c, src/ui/menu.h,
   src/types.h, src/sw.h
+
+The leanXMSS test app (pq/xmss-bench) includes one file from the eXtended Keccak Code Package (XKCP),
+as it is at commit 4bbc04d3393bc25e1eab7da7f47730446b9ea1a0 (its last change), not modified here
+https://github.com/XKCP/XKCP
+Implementation by Ronny Van Keer, released to the public domain under CC0 1.0
+(http://creativecommons.org/publicdomain/zero/1.0/), as its header says.
+  lib/low/KeccakP-1600/ARM/KeccakP-1600-inplace-32bi-armv7m-le-gcc.s
+  -> pq/xmss-bench/src/xkcp/KeccakP-1600-inplace-32bi-armv7m-le-gcc.s

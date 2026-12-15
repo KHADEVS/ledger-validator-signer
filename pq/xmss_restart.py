@@ -1,5 +1,5 @@
 """Whether a restart or a power cut undoes XMSS Bench's leaf record, on a device bound to the test key of
-XMSS_SEED_FILE (see xmss_bench.py).
+XMSS_SEED_FILE (see xmss_bench.py). Signatures with the app's default Keccak, the 3s left out.
 
     python xmss_restart.py usb sign COUNT   signs above the record, one leaf after another, and writes each
                                             step to XMSS_LOG as it goes: pull the cable during it
@@ -8,36 +8,13 @@ XMSS_SEED_FILE (see xmss_bench.py).
     (tcp [PORT] in place of usb: the emulator)
 """
 import os
+import statistics
 import sys
 import time
 
-from xmss_bench import FIRST, LAST, Tcp, Usb, after_record, call, load, record, tool
+from xmss_bench import FIRST, LAST, Tcp, Usb, after_record, call, describe, finish_and_check, load, record, sign, tool
 
 LOG = os.environ.get("XMSS_LOG", "xmss-sign-log.txt")
-
-
-def sign(dev, pp, root, seed, e, m, log=None):
-    """One signature at leaf e: start, search, finish, read; checked against the reference."""
-    t = time.perf_counter()
-    r0, sw, _ = call(dev, 0x21, e.to_bytes(4, "big") + m)
-    if sw != 0x9000:
-        return f"start {sw:#06x}"
-    if log:
-        log.write(f"start {e} {m.hex()} {r0.hex()}\n")
-        log.flush()
-        os.fsync(log.fileno())
-    c = int(tool("search", pp, root, e, m.hex(), r0.hex())[0])
-    _, sw, _ = call(dev, 0x22, c.to_bytes(4, "big"))
-    if sw != 0x9000:
-        return f"finish {sw:#06x}"
-    part = b"".join(call(dev, 0x23, p1=k)[0] for k in range(6))
-    took = time.perf_counter() - t
-    if log:
-        log.write(f"signed {e} {c}\n")
-        log.flush()
-        os.fsync(log.fileno())
-    verdict, same = tool("check", seed.hex(), FIRST, LAST, e, m.hex(), part.hex())
-    return f"{verdict}, {'same as the reference signer' if same == 'same' else 'NOT the reference signer'}, {took * 1e3:.0f} ms"
 
 
 def main():
@@ -47,13 +24,19 @@ def main():
     if rest[0] == "sign":
         seed, pp, prf, root, pk = load(dev)
         e = after_record(dev)
+        totals = []
         with open(LOG, "a") as log:
             for _ in range(int(rest[1])):
                 if e > LAST:
                     break
-                m = os.urandom(36)
-                print(f"{time.strftime('%H:%M:%S')} leaf {e:4}: {sign(dev, pp, root, seed, e, m, log)}", flush=True)
+                s = sign(dev, seed, pp, root, e, os.urandom(36), log=log)
+                timing = f", {s['total'] * 1e3:.0f} ms start to end" if "total" in s else ""
+                print(f"{time.strftime('%H:%M:%S')} leaf {e:4}: {describe(s)}{timing}", flush=True)
+                if "total" in s:
+                    totals.append(s["total"])
                 e += 1
+        if totals:
+            print(f"{len(totals)} signed, start to end median {statistics.median(totals) * 1e3:.0f} ms", flush=True)
         return
 
     checks = []
@@ -87,25 +70,28 @@ def main():
     else:
         checks.append((f"starts the same message again at leaf {e} (the cut came before the host had its first "
                        "randomizer: nothing to compare it with)", sw == 0x9000, sw))
-    least, _, _, second = map(int, tool("search", pp, root, e, m.hex(), r0.hex()))
+    least, _, _, second, threes = map(int, tool("search", pp, root, e, m.hex(), r0.hex()))
     if r["signed"]:
         checks.append(("the c recorded before the cut is the least one, the one the host gave", r["c"] == least, 0x9000))
-    _, sw, _ = call(dev, 0x22, least.to_bytes(4, "big"))
-    part = b"".join(call(dev, 0x23, p1=k)[0] for k in range(6)) if sw == 0x9000 else b""
-    verdict, same = tool("check", seed.hex(), FIRST, LAST, e, m.hex(), part.hex()) if part else ("none", "")
+    sw, _, verdict, same, _, _, _ = finish_and_check(dev, seed, pp, root, e, m, least, threes, skip=True)
     checks.append((f"signs leaf {e} at that c" + (" again, the same signature" if r["signed"] else ", its first signature"),
                    sw == 0x9000 and verdict == "verifies" and same == "same", sw))
     if second < 1 << 21:
-        _, sw, _ = call(dev, 0x22, second.to_bytes(4, "big"))
+        _, sw, _ = call(dev, 0x22, second.to_bytes(4, "big"), p1=1)
         checks.append((f"refuses another admissible c ({second}) at leaf {e}", sw == 0x6986, sw))
     for name, ok, sw in checks:
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {sw:#06x}", flush=True)
+    bad = sum(not ok for _, ok, _ in checks)
     for k in range(10):
         n = e + 1 + k
         if n > LAST:
             break
-        print(f"leaf {n:4}: {sign(dev, pp, root, seed, n, os.urandom(36))}", flush=True)
+        s = sign(dev, seed, pp, root, n, os.urandom(36))
+        timing = f", {s['total'] * 1e3:.0f} ms start to end" if "total" in s else ""
+        print(f"leaf {n:4}: {describe(s)}{timing}", flush=True)
+        bad += "error" in s or s["verdict"] != "verifies" or not s["same"]
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

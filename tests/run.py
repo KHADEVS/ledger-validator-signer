@@ -1291,6 +1291,9 @@ def test_record():
 def tool(emu, args, choice="Approve"):
     """The daemon run for one of its commands on a key's record, and the press it waits for: its
     exit code, what it printed, what it wrote to stderr, and the screens of the question, if any."""
+    # An emulator just started may not have drawn its first screen yet: the question is the first
+    # screen after "is ready", and a press before it lands on the app's menu.
+    emu.wait_screen("is ready", 10)
     emu.sock.close()  # the daemon takes the device for the length of the command
     proc = subprocess.Popen([os.environ["DAEMON"], "--device", f"127.0.0.1:{emu.apdu}"] + args,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1298,7 +1301,8 @@ def tool(emu, args, choice="Approve"):
     for _ in range(300):
         if proc.poll() is not None:
             break
-        if "is ready" not in emu.screen():
+        shown = emu.screen()
+        if shown and "is ready" not in shown:
             seen = emu.choose(choice)
             break
         time.sleep(0.1)
@@ -1325,7 +1329,7 @@ def test_record_files():
     code, _, err, seen = tool(emu, ["--enable-network", "0x" + root.hex()])
     check("files: a network enabled by the daemon, after a press",
           code == 0 and seen and seen[0] == "Enable / auto signing"
-          and emu.send(ATTEST, vote(key, root, 1, 2))[1] == NOT_STARTED, err)
+          and emu.send(ATTEST, vote(key, root, 1, 2))[1] == NOT_STARTED, err + str(seen))
     pubkey = emu.pubkey(key)
     code, _, err, seen = tool(emu, ["--start-new-key", str(key)])
     check("files: a key started as new by the daemon, after a press",
@@ -2035,10 +2039,14 @@ def test_randao_ahead():
         "source": {"epoch": str(epoch - 1), "root": "0x" + "33" * 32},
         "target": {"epoch": str(epoch), "root": "0x" + "44" * 32}}}
 
-    def reveal(e):
-        """The reveal of epoch `e`: answered and valid, and what came back."""
+    def reveal(e, timed=None):
+        """The reveal of epoch `e`: answered and valid, and what came back. The time the answer took
+        goes to `timed`, without the check of the signature, which takes py_ecc half a second."""
         request = {"type": "RANDAO_REVEAL", "fork_info": info, "randao_reveal": {"epoch": str(e)}}
+        began = time.monotonic()
         status, text = http("POST", f"{url}/api/v1/eth2/sign/{key}", request, "application/json")
+        if timed is not None:
+            timed.append(time.monotonic() - began)
         root = sha(pad(le(e)), domain(b"\2\0\0\0", fulu, MAINNET))
         try:
             ok = status == 200 and bls.Verify(unhex(key), root, unhex(json.loads(text)["signature"]))
@@ -2073,15 +2081,16 @@ def test_randao_ahead():
                     http("POST", f"{url}/api/v1/eth2/sign/{key}", exit_request, "application/json")[0]))
                 pressing.start()
                 time.sleep(0.5)  # the exit is on the screen
-                began, got = time.monotonic(), []
-                asking = threading.Thread(target=lambda: got.append((*reveal(epoch), time.monotonic() - began)))
+                got, timed = [], []
+                asking = threading.Thread(target=lambda: got.append(reveal(epoch, timed)))
                 asking.start()
                 asking.join(2)
-                while_busy = bool(got)  # answered before the press
+                while_busy = bool(timed)  # answered before the press
                 emu.choose("Approve")
                 pressing.join(60)
                 asking.join(60)
-                ok, detail, took = got[0] if got else (False, "no answer", 0)
+                ok, detail = got[0] if got else (False, "no answer")
+                took = timed[0] if timed else 0
                 check("ahead: while the device waits for a press, a reveal signed ahead is answered at once",
                       while_busy and ok and took < 0.5 and exited == [200],
                       f"{detail}, in {took * 1000:.0f} ms, before the press: {while_busy}, exit {exited}")

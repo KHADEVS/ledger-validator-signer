@@ -29,18 +29,22 @@ it doesn't check that `c` is the least one.
 2. **The host** searches the least `c` such that the digest under `R_0 + c` is a codeword.
 3. **FINISH (c).** The device refuses `c >= 2^21` and refuses a `c` whose digest is not a
    codeword. It writes `c` to flash before it computes anything of the one-time key, then returns
-   `R = R_0 + c` and the 72 chain values. The same `c` again gives the same signature, for an
+   `R = R_0 + c` and the 72 chain values, or, if the host asks, only those whose digit isn't 3
+   ([below](#the-chains-whose-digit-is-3)). The same `c` again gives the same signature, for an
    answer lost on the way. Another `c` at that leaf is refused, even an admissible one.
 4. **The host** adds the leaf index and the authentication path from its copy of the public tree.
 
 So at most one codeword per leaf ever leaves the device, as for the reference signer. The record stays
-through restarts and power cuts, and the test app binds to the first key it loads, so loading the key
-again doesn't reset it.
+through restarts and power cuts. The test app binds to the first key it loads, all four values of it
+(the seed of the chain starts, `SK.prf`, `P` and `root`). Loading that key again doesn't reset the
+record, and any other key is refused, even one with the same public key.
 
 The reservation at START matters. Without it, a host could get `R_0` for many messages at one leaf
 before committing to any. It could then choose among all their codewords. The first version of the
-test app had that flaw. The second forgot its record when a key was loaded again. The measurements
-below are from the third, version 0.0.3.
+test app had that flaw. The second forgot its record when a key was loaded again. The third, version
+0.0.3, bound only the public key, which let a host choose the codeword
+([below](#what-the-device-must-hold-fixed)). Version 0.0.4 binds the whole key. The measurements below
+are from version 0.0.4.
 
 ## What the host gains
 
@@ -73,35 +77,94 @@ relies on it, the leanXMSS authors or another cryptographer should check the arg
 bound trades bits for missed signatures: `2^20` costs about 3 bits, but about one signature in 3,200
 would fail.
 
-## What the device measured (Nano S Plus, OS 1.7.0, 2026-12-14)
+## What the device must hold fixed
 
-A test key over leaves 0 to 1023: a pruned key, outside the specification's public key, but each
-signature costs the same work. Each signature was checked with `lean_xmss::verify` and compared
-with `lean_xmss::sign`.
+The argument above needs `R_0` to be out of the host's hands. `R_0` comes from `SK.prf`. A host that
+can make the device sign with an `SK.prf` of its own knows `R_0` for every message, so it can work
+the whole search offline. For each `SK.prf` it tries, it gets a codeword for `(M, e)`. It can also
+compute codewords for messages of its own choosing, with randomizers of its own choosing. Once two
+of these codewords are equal, it loads its `SK.prf`, has the device sign `M` at leaf `e`, and the
+same chain values sign the second message. That is a birthday search over the about `2^127`
+codewords, and each codeword costs about `2^17` trials. By my count that is about `2^82` hash
+calls, far below the 139 bits above. This is my estimate and it hasn't been reviewed.
 
-- **30 of 30 signatures verify**, and each is byte-identical to the reference signer's, since the
-  host took the least `c`.
-- **Device time per signature, USB included: 271.4 ms** (median; 270.5 to 274.8).
-  - START, with its flash write: 9.0 ms.
-  - FINISH, with its flash write and about 159 permutations: 191.8 ms.
-  - The 1,314 bytes out, in 6 exchanges: 70.5 ms.
-- **The first signature after loading: 271.9 ms.** The device rebuilds nothing; the host keeps the
-  public tree.
-- **Host search:** 21.3 ms median and 72.8 ms at most, on one thread of a Ryzen 7 5700X (25 ms and
-  185 ms over the 30 signatures of version 0.0.2).
-- **All 12 behaviour checks pass:**
+Version 0.0.3 bound only `P` and `root`, the public key. A host could load that public key again
+with another `SK.prf`, and the device took it. The test app holds its test key in the clear, so
+there was nothing to steal there. But the attack shows what a signer needs. The device must hold
+the chain seed, `SK.prf`, `P` and `root` as one key, imported in one authenticated piece, and must
+never sign under a part of it changed. Version 0.0.4 hashes all four values when it binds, and
+refuses a key whose hash differs, even when the public key is the same. The emulator runs check
+both cases: the same public key with another `SK.prf`, and with another chain seed.
+
+A changed chain seed alone gives signatures that don't verify, since the leaf no longer matches.
+So it costs liveness, not security. A host that moves the leaf record far ahead also costs liveness
+only, like a far-future vote in a BLS signer's record. The test app keeps its record in one copy;
+a signer keeps two, as the validator app does, so that a cut write leaves one whole.
+
+## The chains whose digit is 3
+
+A codeword digit `d` opens its chain `d` steps from its start. A chain is 3 steps long (`w = 4`), so
+at digit 3 the signature carries the chain's end. That end is part of the one-time public key, which
+hashes into the leaf. It isn't secret: whoever holds the public tree can recompute it. On codewords,
+a digit is 3 with probability 0.436 (exact count: 0.109, 0.176, 0.279 and 0.436 for 0 to 3), so a
+signature has 31.4 of its 72 chains at their end on average.
+
+With `FINISH` and P1 = 1, the device leaves those chains out. It squeezes the chain starts only up
+to the last chain it returns, walks the chains whose digit isn't 3, and returns them in order; the
+host puts the chain ends back. On average the
+device walks 52.8 chain steps instead of 147 and sends about 749 bytes instead of 1,314. What it
+returns is a subset of what it returned before, so the host learns nothing new. P1 = 0 still
+returns every chain.
+
+The host needs the chain ends of the leaf it signs. The test host computes them from the seed it
+holds. A signer's host would get them from the offline computer that made the key, together with
+the tree, and can check them: they hash to the leaf, and the authentication path ties the leaf to
+`root`. The emulator runs check that the signatures are byte-identical either way. On the chip,
+leaving them out took a signature from 144.0 ms to 83.1 ms ([below](#what-the-device-measured-nano-s-plus-os-170-2026-12-15)).
+
+## What the device measured (Nano S Plus, OS 1.7.0, 2026-12-15)
+
+Version 0.0.4, with a test key over leaves 0 to 1023: a pruned key, outside the specification's
+public key, but each signature costs the same work. Each signature was checked with
+`lean_xmss::verify` and compared with `lean_xmss::sign`.
+
+- **Keccak-f[1600]:** 1,173 µs a permutation in the app's compact loop, 296 µs with the ARMv7-M
+  assembly of the [XKCP](https://github.com/XKCP/XKCP). Both reach the same state.
+- **120 of 120 signatures verify**, and each is byte-identical to the reference signer's, since the
+  host took the least `c`: 30 in each of the four ways below.
+
+  | Keccak, chains | Device, USB included | FINISH | Out | Host search | Start to end |
+  |---|---|---|---|---|---|
+  | compact loop, every chain | 282.0 ms (281.2 to 283.5) | 201.1 ms | 1,314 bytes, 71.8 ms | 6.2 ms | 297.7 ms |
+  | compact loop, the 3s left out | 139.4 ms (112.3 to 165.4) | 86.7 ms | 756 bytes, 43.8 ms | 6.9 ms | 151.0 ms |
+  | XKCP, every chain | 144.0 ms (143.1 to 144.9) | 64.0 ms | 1,314 bytes, 71.8 ms | 3.8 ms | 159.2 ms |
+  | **XKCP, the 3s left out** | **83.1 ms** (66.2 to 90.2) | 31.2 ms | 756 bytes, 43.8 ms | 4.1 ms | **95.0 ms** |
+
+  Medians. START, with its flash write, took 7.9 to 9.0 ms; FINISH is with its flash write. With
+  the 3s left out, the signatures held 648 to 864 bytes, 752.7 on average. The host search ran on
+  the 16 threads of a Ryzen 7 5700X, 28.0 ms at most. The compact loop with every chain is the
+  work of version 0.0.3, which took 271.4 ms for it on 2026-12-14; why it is 10.6 ms slower now was
+  not looked into. The last line is the app's default: about 31 signatures in the 3 s of a
+  validator's time.
+- **The first signature after loading the key: 282.0 ms**, the median of its 30. The device
+  rebuilds nothing; the host keeps the public tree.
+- **All 17 behaviour checks pass:**
   - refused: another message at a signed leaf, a lower leaf, and a second message at a leaf only
     started;
   - the same `R_0` for the same message;
-  - refused: a `c` that isn't a codeword, and `c = 2^21`;
-  - the same signature for the same `c`;
+  - refused: a `c` that isn't a codeword, `c = 2^21`, and a FINISH that is neither every chain
+    nor the 3s left out;
+  - the same signature for the same `c`, and with every chain the chain ends the host put back;
   - refused: another admissible `c`;
   - after a new START of the same message, only the recorded `c`;
-  - refused: another key.
-- **A pulled cable.** After 104 signatures, the cable was pulled while the host sent leaf 194's
-  `c`. Back on, the record held leaf 194, reserved and not signed. The device refused another
-  message there and leaf 193, gave the same `R_0` as before the cut, signed at the least `c`, refused
-  another admissible one, and signed the next 10 leaves. The cut did not fall during a flash write.
+  - refused: the same public key with another SK.prf, the same public key with another seed, and
+    another key; its own key loaded again.
+- **A pulled cable.** The app signed leaves 122 to 161, the 3s left out, 97.5 ms at the median from
+  start to end. The cable was pulled 8 s in. Back on, the record held leaf 162 signed with its least
+  `c`, whose signature the host had not read: an answer lost. The device still refused another key,
+  another message at leaf 162 and leaf 161, gave the same `R_0` for the same message, gave the same
+  signature again at the recorded `c`, refused another admissible one, and signed the next 10 leaves
+  in 81 to 117 ms each. The cut did not fall during a flash write.
 - **leanVRF** (`crates/lean_vrf`): the device returns slot `i`'s secret, a slice of
   `SHAKE256("VRF_SECRET" | seed | LE64(i / 1024))`, and the host adds the path. Each secret
   equalled the reference's and its proof verified. The time depends on the slot's place in its
@@ -109,11 +172,12 @@ with `lean_xmss::sign`.
 
   | Slot's place in its batch | Time |
   |---|---|
-  | 0 | 5.8 ms |
-  | 511 | 161 ms |
-  | 1023 | 315 ms |
+  | 0 | 6.0 ms |
+  | 511 | 46.0 ms |
+  | 700 (slot 1724) | 59.8 ms |
+  | 1023 | 86.0 ms |
 
-  A proposer reveals once per block it proposes.
+  Version 0.0.3 took 5.8, 161 and 315 ms. A proposer reveals once per block it proposes.
 
 ## Keys
 
@@ -122,6 +186,15 @@ leanVRF tree about `2^33.2`. On one thread of a Ryzen 7 5700X, a pruned key over
 31.0 s and a leanVRF key over `2^20` slots took 0.45 s. That gives about 35 hours for the full
 leanXMSS key and 31 minutes for the full leanVRF tree on one thread. The reference code builds on
 one thread for now.
+
+The subtrees under the `2^22` nodes ten levels above the leaves don't depend on one another, so
+`xmss-host full` builds them on every thread and writes each node to a file as it's made: a run
+cut short goes on from there. Its nodes matched the reference's on keys over `2^14`, `2^16` and
+`2^20` leaves. The full key, all `2^32` leaves, took **4 h 13 min** on the 16 threads of the same
+Ryzen 7 5700X, at the lowest priority, with other test jobs running beside it at times. The levels
+above took 1.1 s and loading the key into `lean_xmss` 1.0 s. Then 64 signatures by `lean_xmss::sign`,
+at leaves spread from leaf 0 to the last one, all verified against the public key
+([run](runs/2026-12-15-fullkey.txt)). The leanVRF tree has not been built in full.
 
 So keys are made on an offline computer and their seeds go into the device encrypted. The RFP
 allows this, but the offline computer then holds the seeds while it builds the tree, and the threat

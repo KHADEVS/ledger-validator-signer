@@ -40,6 +40,9 @@ const HOLD: Duration = Duration::from_secs(2);
 /// slot come in bursts, at its start and when its votes and aggregates are due, and a reveal
 /// signed ahead holds the device for as long as any signature: it is signed in a lull.
 const IDLE: Duration = Duration::from_millis(1500);
+/// While nothing waits for the device, how often the OS is asked whether the app is open: once it
+/// was closed or the device unplugged, every key is derived again before a duty needs it.
+const WARM_POLL: Duration = Duration::from_secs(1);
 /// How long a request of rank `LATER` or more waits before the device takes it. Requests come in
 /// bursts: in a rehearsal with three clients, twice a selection proof for a slot more than 60
 /// slots ahead came in the same millisecond as the RANDAO reveal of a block. The device took the
@@ -904,7 +907,9 @@ impl Queue {
         }
     }
 
-    /// The request to serve next, once there is one.
+    /// The request to serve next, once there is one: the order the loop of `serve` takes them in,
+    /// through `next_before`, for the tests.
+    #[cfg(test)]
     fn next(&self) -> Waiting {
         let mut list = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -1287,6 +1292,7 @@ fn serve(config: &Config) -> Result<(), String> {
     let answers = kept.clone();
     std::thread::spawn(move || receive(requests, &answers, &keys, &shares, &incoming));
     let mut ahead = Ahead::default();
+    let mut warm = device::Warm::started(&device);
     // The device signs one request at a time, the first in the order of `rank` of those waiting.
     // After a RANDAO reveal or a Gloas block it is kept for the proposal's next request, until
     // that comes or for `HOLD`, and signs only votes and sync committee messages meanwhile. Left
@@ -1299,27 +1305,51 @@ fn serve(config: &Config) -> Result<(), String> {
             Some(next) => next,
             None => {
                 held = None;
-                if !config.randao_ahead || queue.holding().is_some() || !ahead.waiting(&lock(&kept))
-                {
-                    queue.next()
-                } else if let Some(next) = queue.next_before(Instant::now() + IDLE, u8::MAX) {
-                    next
-                } else {
-                    let taken = match queue.holding() {
-                        Some(_) => None,
-                        None => ahead.take(&lock(&kept)),
+                // Idle: every `WARM_POLL`, a step of `warm`, and once idle for `IDLE`, a RANDAO
+                // reveal ahead if one is in line.
+                let since = Instant::now();
+                let next = loop {
+                    let ahead_due = config.randao_ahead
+                        && queue.holding().is_none()
+                        && ahead.waiting(&lock(&kept));
+                    let poll = Instant::now() + WARM_POLL;
+                    let until = if ahead_due {
+                        poll.min(since + IDLE)
+                    } else {
+                        poll
                     };
-                    if let Some(((epoch, slot), duty)) = taken {
-                        // A refusal is left for the request itself to meet, with its reason.
-                        let started = Instant::now();
-                        let said = match ask_kept(&mut device, &kept, device::RANDAO, &duty) {
-                            Ok(_) => format!("signed in {} ms", started.elapsed().as_millis()),
-                            Err(Device(why)) => format!("not signed: {why}"),
-                            Err(_) => "not signed".to_owned(),
-                        };
-                        eprintln!("key {slot}: the RANDAO reveal of epoch {epoch} ahead, {said}");
+                    if let Some(next) = queue.next_before(until, u8::MAX) {
+                        break Some(next);
                     }
-                    continue;
+                    if queue.holding().is_some() {
+                        continue;
+                    }
+                    if let Some(said) = warm.step(&mut device, config.keys) {
+                        eprintln!("{said}");
+                        continue;
+                    }
+                    if ahead_due && Instant::now() >= since + IDLE {
+                        // Taken in a statement of its own: the lock on `kept` ends with it, and
+                        // `ask_kept` takes that lock again.
+                        let taken = ahead.take(&lock(&kept));
+                        if let Some(((epoch, slot), duty)) = taken {
+                            // A refusal is left for the request itself to meet, with its reason.
+                            let started = Instant::now();
+                            let said = match ask_kept(&mut device, &kept, device::RANDAO, &duty) {
+                                Ok(_) => format!("signed in {} ms", started.elapsed().as_millis()),
+                                Err(Device(why)) => format!("not signed: {why}"),
+                                Err(_) => "not signed".to_owned(),
+                            };
+                            eprintln!(
+                                "key {slot}: the RANDAO reveal of epoch {epoch} ahead, {said}"
+                            );
+                        }
+                        break None;
+                    }
+                };
+                match next {
+                    Some(next) => next,
+                    None => continue,
                 }
             }
         };
@@ -1628,6 +1658,17 @@ fn main() {
         None => serve_combined(&config),
     };
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--list-devices" {
+        match usb::list() {
+            Ok(paths) if paths.is_empty() => eprintln!("no Ledger Nano S Plus is plugged in"),
+            Ok(paths) => paths.iter().for_each(|path| println!("{path}")),
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.len() == 3 && args[1] == "--ssz-roots" {
         if let Err(why) = ssz_roots(&args[2]) {
             eprintln!("{why}");
@@ -1732,8 +1773,14 @@ mod tests {
             "PAYLOAD_ATTESTATION_MESSAGE",
             "EXECUTION_PAYLOAD_ENVELOPE",
         ];
+        // They all come at one instant: the ones of rank `LATER` or more then settle together,
+        // however slowly a busy machine adds them, and go in the order of their rank.
+        let came = Instant::now();
         for (number, kind) in kinds.iter().enumerate() {
-            queue.add(waiting(kind, number as u64));
+            queue.add(Waiting {
+                came,
+                ..waiting(kind, number as u64)
+            });
         }
         let order: Vec<&str> = (0..kinds.len())
             .map(|_| kinds[queue.next().slot as usize])
@@ -1844,9 +1891,14 @@ mod tests {
     fn a_request_not_due_in_the_slot_goes_once_it_has_waited() {
         let queue = Queue::default();
         let start = Instant::now();
-        queue.add(waiting("VALIDATOR_REGISTRATION", 1));
-        queue.add(waiting("AGGREGATION_SLOT", 2));
-        queue.add(waiting("ATTESTATION", 3));
+        // One instant for all three, so that the two that wait settle together.
+        let at = |kind, number| Waiting {
+            came: start,
+            ..waiting(kind, number)
+        };
+        queue.add(at("VALIDATOR_REGISTRATION", 1));
+        queue.add(at("AGGREGATION_SLOT", 2));
+        queue.add(at("ATTESTATION", 3));
         // A vote goes at once, the rest once it has waited, in the order of rank.
         assert_eq!(queue.next().slot, 3);
         assert!(start.elapsed() < SETTLE);
