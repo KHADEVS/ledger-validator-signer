@@ -5,9 +5,9 @@
 //!                                  the second least such c, and how many digits of the least's codeword
 //!                                  are 3; on every thread
 //!   fill SEED FIRST LAST E M PART  the device's part with the chains whose digit is 3 left out, put back
-//!                                  together: R | 72 chain values. The chain ends come from the key, as the
+//!                                  together: R | 80 chain values. The chain ends come from the key, as the
 //!                                  computer that made it would hand them over
-//!   check SEED FIRST LAST E M PART the device's whole part (R | 72 chain values) with the reference path:
+//!   check SEED FIRST LAST E M PART the device's whole part (R | 80 chain values) with the reference path:
 //!                                  whether it verifies, and whether it is the reference signer's own
 //!   vrf SEED FIRST LAST I SECRET   whether SECRET is secret I of the TEST leanVRF key of SEED over slots
 //!                                  FIRST..=LAST: equal to the reference's, and its proof verifies
@@ -22,13 +22,15 @@
 //!   serve                          the commands above, one per line on stdin, each answer on one line
 //! Values in hex. A test tool: the seed is given on the command line.
 use keccak256::{hash_many, shake256_many};
+use lean_vrf::VRF_VALUE_LEN;
 use lean_xmss::internals::{
     ADRS_LEN, ADRS_WOTS_PRF, Digest, N, PublicParam, V, adrs, chain_adrs, chain_ends, codeword,
     key_values, message_digest, node, pk_root, sig_chain_values, sig_path, sig_randomizer,
     wots_pk_adrs,
 };
 use lean_xmss::{
-    LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature, SIG_SIZE, sign, verify,
+    LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature, MESSAGE_LEN, Message,
+    PUB_KEY_SIZE, SIG_SIZE, sign, verify,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
@@ -53,11 +55,14 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// (r + c) mod 2^144, big endian: the device's sum.
-fn plus(r: &[u8; 18], c: u64) -> [u8; 18] {
+/// The device's part: the randomizer, then every chain value.
+const PART_LEN: usize = N + V * N;
+
+/// (r + c) mod 2^(8 N), big endian: the device's sum.
+fn plus(r: &Digest, c: u64) -> Digest {
     let mut out = *r;
     let mut carry = c as u128;
-    for k in (0..18).rev() {
+    for k in (0..N).rev() {
         let s = out[k] as u128 + (carry & 0xFF);
         out[k] = s as u8;
         carry = (carry >> 8) + (s >> 8);
@@ -71,11 +76,11 @@ fn threads() -> u64 {
 
 /// The least c from `from` whose randomizer makes a codeword, in rounds of one block per thread.
 fn least_from(
-    pp: &[u8; 18],
-    root: &[u8; 18],
+    pp: &PublicParam,
+    root: &Digest,
     e: u32,
-    m: &[u8; 36],
-    r0: &[u8; 18],
+    m: &Message,
+    r0: &Digest,
     from: u64,
 ) -> Option<u64> {
     const BLOCK: u64 = 4096;
@@ -105,7 +110,7 @@ fn least_from(
 }
 
 /// How many c below 2^21 make a codeword.
-fn admissible(pp: &[u8; 18], root: &[u8; 18], e: u32, m: &[u8; 36], r0: &[u8; 18]) -> usize {
+fn admissible(pp: &PublicParam, root: &Digest, e: u32, m: &Message, r0: &Digest) -> usize {
     let t = threads();
     let size = (1u64 << 21).div_ceil(t);
     std::thread::scope(|s| {
@@ -256,7 +261,7 @@ fn full(seed: &[u8; 32], file: &str) -> String {
     }
     let root = level[0];
     let upper = t.elapsed().as_secs_f64();
-    let mut pk_bytes = [0u8; 36];
+    let mut pk_bytes = [0u8; PUB_KEY_SIZE];
     pk_bytes[..N].copy_from_slice(&root);
     pk_bytes[N..].copy_from_slice(&pp);
     let pk = LeanXmssPublicKey::from_bytes(&pk_bytes);
@@ -272,7 +277,7 @@ fn full(seed: &[u8; 32], file: &str) -> String {
         .collect();
     let mut ok = 0;
     for (k, &e) in leaves.iter().enumerate() {
-        let m = [k as u8; 36];
+        let m = [k as u8; MESSAGE_LEN];
         let sig = sign(&sk, &m, e);
         ok += verify(&pk, &m, &sig) as usize;
     }
@@ -300,9 +305,9 @@ fn run(a: &[String], keys: &mut Keys) -> String {
             )
         }
         "search" => {
-            let (pp, root) = (unhex::<18>(&a[1]), unhex::<18>(&a[2]));
+            let (pp, root) = (unhex::<N>(&a[1]), unhex::<N>(&a[2]));
             let e: u32 = a[3].parse().unwrap();
-            let (m, r0) = (unhex::<36>(&a[4]), unhex::<18>(&a[5]));
+            let (m, r0) = (unhex::<MESSAGE_LEN>(&a[4]), unhex::<N>(&a[5]));
             let t = Instant::now();
             let least = least_from(&pp, &root, e, &m, &r0, 0).expect("a codeword");
             let took = t.elapsed().as_micros();
@@ -320,7 +325,7 @@ fn run(a: &[String], keys: &mut Keys) -> String {
             let seed = unhex::<32>(&a[1]);
             let (first, last): (u32, u32) = (a[2].parse().unwrap(), a[3].parse().unwrap());
             let e: u32 = a[4].parse().unwrap();
-            let m = unhex::<36>(&a[5]);
+            let m = unhex::<MESSAGE_LEN>(&a[5]);
             let part = unhex_vec(&a[6]);
             let sk = keys.get(&seed, first, last);
             let pk = sk.public_key();
@@ -359,8 +364,8 @@ fn run(a: &[String], keys: &mut Keys) -> String {
             let seed = unhex::<32>(&a[1]);
             let (first, last): (u32, u32) = (a[2].parse().unwrap(), a[3].parse().unwrap());
             let e: u32 = a[4].parse().unwrap();
-            let m = unhex::<36>(&a[5]);
-            let part = unhex::<1314>(&a[6]);
+            let m = unhex::<MESSAGE_LEN>(&a[5]);
+            let part = unhex::<PART_LEN>(&a[6]);
             let sk = keys.get(&seed, first, last);
             let pk: LeanXmssPublicKey = sk.public_key();
             let reference = sign(sk, &m, e);
@@ -381,7 +386,7 @@ fn run(a: &[String], keys: &mut Keys) -> String {
             let seed = unhex::<32>(&a[1]);
             let (first, last): (u32, u32) = (a[2].parse().unwrap(), a[3].parse().unwrap());
             let i: u32 = a[4].parse().unwrap();
-            let secret = unhex::<36>(&a[5]);
+            let secret = unhex::<VRF_VALUE_LEN>(&a[5]);
             let key = lean_vrf::VrfKey::pruned(seed, first..=last).expect("a range");
             let mut proof = key.proof(i).expect("a slot of the key");
             let same = proof[0] == secret;

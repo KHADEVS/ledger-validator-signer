@@ -1,0 +1,22 @@
+00:14:53 XMSS Bench answers again
+00:14:53 XMSS Bench 0.0.5 on the Nano S Plus: check
+test key loaded: public key deb2f52dc30421e88f8e16752e4437a00368628b23291f958d39e3919a4837acb8d99e419d490f44, leaves 0..1023
+record after the restart: leaf 201, reserved, not signed
+the log's last start: leaf 201
+ok   another key is still refused after the restart: 0x6984
+ok   refuses another message at leaf 201: 0x6986
+ok   refuses leaf 200, below it: 0x6986
+ok   gives the same first randomizer for the same message at leaf 201 as before the cut: 0x9000
+ok   signs leaf 201 at that c, its first signature: 0x9000
+ok   refuses another admissible c (255570) at leaf 201: 0x6986
+leaf  202: verifies, same as the reference signer, 112 ms start to end
+leaf  203: verifies, same as the reference signer, 98 ms start to end
+leaf  204: verifies, same as the reference signer, 104 ms start to end
+leaf  205: verifies, same as the reference signer, 91 ms start to end
+leaf  206: verifies, same as the reference signer, 114 ms start to end
+leaf  207: verifies, same as the reference signer, 104 ms start to end
+leaf  208: verifies, same as the reference signer, 104 ms start to end
+leaf  209: verifies, same as the reference signer, 109 ms start to end
+leaf  210: verifies, same as the reference signer, 123 ms start to end
+leaf  211: verifies, same as the reference signer, 97 ms start to end
+00:14:56 done: exit 0

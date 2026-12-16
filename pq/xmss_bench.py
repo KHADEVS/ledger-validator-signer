@@ -27,7 +27,7 @@ import time
 
 HOST = os.environ.get("XMSS_HOST", os.path.join(os.path.dirname(os.path.abspath(__file__)), "host", "target", "release", "xmss-host"))
 FIRST, LAST = 0, 1023
-N, V = 18, 72
+N, V, MSG_LEN = 20, 80, 40
 COMPACT, ASSEMBLY = 0, 1
 
 
@@ -134,9 +134,9 @@ def load(dev):
 
 def record(dev):
     out, sw, _ = call(dev, 0x26)
-    assert sw == 0x9000 and len(out) == 47, f"record {sw:#06x}"
-    return {"bound": out[0], "used": out[1], "e": int.from_bytes(out[2:6], "big"), "msg": out[6:42],
-            "signed": out[42], "c": int.from_bytes(out[43:47], "big")}
+    assert sw == 0x9000 and len(out) == 11 + MSG_LEN, f"record {sw:#06x}"
+    return {"bound": out[0], "used": out[1], "e": int.from_bytes(out[2:6], "big"), "msg": out[6:6 + MSG_LEN],
+            "signed": out[6 + MSG_LEN], "c": int.from_bytes(out[7 + MSG_LEN:11 + MSG_LEN], "big")}
 
 
 def after_record(dev):
@@ -231,7 +231,7 @@ def main():
         print(f"\n{name}:", flush=True)
         rows = []
         for k in range(count):
-            m = os.urandom(36)
+            m = os.urandom(MSG_LEN)
             s = sign(dev, seed, pp, root, e, m, skip=skip, count_all=k < 3 and impl == ASSEMBLY and skip)
             e += 1
             total_signed += 1
@@ -258,7 +258,7 @@ def main():
     _, sw, _ = call(dev, 0x28, p1=ASSEMBLY)
     last = e - 1
     checks = []
-    m = os.urandom(36)
+    m = os.urandom(MSG_LEN)
     _, sw, _ = call(dev, 0x21, last.to_bytes(4, "big") + m)
     checks.append(("refuses another message at the last leaf signed (at the start, before R_0)", sw == 0x6986, sw))
     _, sw, _ = call(dev, 0x21, (last - 1).to_bytes(4, "big") + m)
@@ -266,7 +266,7 @@ def main():
     e2 = last + 1
     r0, sw, _ = call(dev, 0x21, e2.to_bytes(4, "big") + m)
     checks.append(("starts a new leaf", sw == 0x9000, sw))
-    _, sw, _ = call(dev, 0x21, e2.to_bytes(4, "big") + os.urandom(36))
+    _, sw, _ = call(dev, 0x21, e2.to_bytes(4, "big") + os.urandom(MSG_LEN))
     checks.append(("refuses a second message at a leaf only started (no R_0 for it)", sw == 0x6986, sw))
     r0b, sw, _ = call(dev, 0x21, e2.to_bytes(4, "big") + m)
     checks.append(("starts the same message again at that leaf, same R_0", sw == 0x9000 and r0b == r0, sw))
@@ -290,7 +290,7 @@ def main():
     _, sw2, _ = call(dev, 0x22, c.to_bytes(4, "big"), p1=1)
     checks.append(("after a new start of the same message, the same c only", sw == 0x9000 and sw2 == 0x9000, sw2))
     key = seed + bytes.fromhex(pp) + bytes.fromhex(prf) + bytes.fromhex(root)
-    _, sw, _ = call(dev, 0x20, key[:32] + key[32:50] + os.urandom(32) + key[82:])
+    _, sw, _ = call(dev, 0x20, key[:32 + N] + os.urandom(32) + key[64 + N:])
     checks.append(("refuses the same public key with another SK.prf", sw == 0x6984, sw))
     _, sw, _ = call(dev, 0x20, os.urandom(32) + key[32:])
     checks.append(("refuses the same public key with another seed", sw == 0x6984, sw))

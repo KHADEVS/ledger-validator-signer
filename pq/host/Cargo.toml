@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# The reference code: leanEthereum/leanVM at bd4218f.
+# The reference code: leanEthereum/leanVM at 0d52495, leanXMSS at 160 bits.
 [dependencies]
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "bd4218f781fdc46e7eab227d458946c710bd1bdf" }
-keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "bd4218f781fdc46e7eab227d458946c710bd1bdf", features = ["std"] }
-lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "bd4218f781fdc46e7eab227d458946c710bd1bdf" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "0d5249571e9b7fccd02e2b7a3f610b036095c65b" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "0d5249571e9b7fccd02e2b7a3f610b036095c65b", features = ["std"] }
+lean_vrf = { git = "https://github.com/leanEthereum/leanVM", rev = "0d5249571e9b7fccd02e2b7a3f610b036095c65b" }
 
 [profile.release]
 debug = false

@@ -1,0 +1,17 @@
+Key generation at leanXMSS's 160-bit parameters (leanVM 0d52495), on one thread of an AMD Ryzen 7 5700X
+(8 cores, 16 threads), WSL 2, `xmss-host gen K`: a pruned leanXMSS key over 2^K leaves, then a pruned
+leanVRF key over 2^K slots, in seconds.
+
+2^16: 2.412 0.033
+2^18: 9.807 0.135
+2^20: 37.969 0.510
+
+The full keys (2^32) at the 2^20 rate: about 43 hours for leanXMSS (266 * 2^32 permutations) and about
+35 minutes for leanVRF, on one thread. The reference code builds a key on one thread.
+
+`xmss-host subtrees K`, the nodes 2^10 leaves up that `xmss-host full` builds on every thread, against
+the reference's (a full-key run was going on beside it, so the times are not comparable):
+
+2^14: 16 nodes same
+2^16: 64 nodes same
+2^20: 1024 nodes same

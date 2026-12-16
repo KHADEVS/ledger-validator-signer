@@ -1,0 +1,67 @@
+23:54:40 XMSS Bench 0.0.5 on the Nano S Plus: sign 600
+test key loaded: public key deb2f52dc30421e88f8e16752e4437a00368628b23291f958d39e3919a4837acb8d99e419d490f44, leaves 0..1023
+record: leaf 157 signed with c 130858
+23:54:44 leaf  158: verifies, same as the reference signer, 836 ms start to end
+23:54:45 leaf  159: verifies, same as the reference signer, 437 ms start to end
+23:54:45 leaf  160: verifies, same as the reference signer, 190 ms start to end
+23:54:45 leaf  161: verifies, same as the reference signer, 232 ms start to end
+23:54:46 leaf  162: verifies, same as the reference signer, 160 ms start to end
+23:54:46 leaf  163: verifies, same as the reference signer, 160 ms start to end
+23:54:46 leaf  164: verifies, same as the reference signer, 130 ms start to end
+23:54:47 leaf  165: verifies, same as the reference signer, 110 ms start to end
+23:54:47 leaf  166: verifies, same as the reference signer, 116 ms start to end
+23:54:47 leaf  167: verifies, same as the reference signer, 100 ms start to end
+23:54:47 leaf  168: verifies, same as the reference signer, 128 ms start to end
+23:54:48 leaf  169: verifies, same as the reference signer, 158 ms start to end
+23:54:48 leaf  170: verifies, same as the reference signer, 165 ms start to end
+23:54:48 leaf  171: verifies, same as the reference signer, 118 ms start to end
+23:54:49 leaf  172: verifies, same as the reference signer, 143 ms start to end
+23:54:49 leaf  173: verifies, same as the reference signer, 119 ms start to end
+23:54:49 leaf  174: verifies, same as the reference signer, 119 ms start to end
+23:54:49 leaf  175: verifies, same as the reference signer, 109 ms start to end
+23:54:50 leaf  176: verifies, same as the reference signer, 124 ms start to end
+23:54:50 leaf  177: verifies, same as the reference signer, 134 ms start to end
+23:54:50 leaf  178: verifies, same as the reference signer, 158 ms start to end
+23:54:51 leaf  179: verifies, same as the reference signer, 145 ms start to end
+23:54:51 leaf  180: verifies, same as the reference signer, 152 ms start to end
+23:54:51 leaf  181: verifies, same as the reference signer, 119 ms start to end
+23:54:53 leaf  182: verifies, same as the reference signer, 1476 ms start to end
+23:54:54 leaf  183: verifies, same as the reference signer, 942 ms start to end
+23:54:55 leaf  184: verifies, same as the reference signer, 471 ms start to end
+23:54:57 leaf  185: verifies, same as the reference signer, 797 ms start to end
+23:54:57 leaf  186: verifies, same as the reference signer, 427 ms start to end
+23:54:58 leaf  187: verifies, same as the reference signer, 504 ms start to end
+23:54:59 leaf  188: verifies, same as the reference signer, 395 ms start to end
+23:55:00 leaf  189: verifies, same as the reference signer, 591 ms start to end
+23:55:01 leaf  190: verifies, same as the reference signer, 535 ms start to end
+23:55:02 leaf  191: verifies, same as the reference signer, 397 ms start to end
+23:55:03 leaf  192: verifies, same as the reference signer, 646 ms start to end
+23:55:03 leaf  193: verifies, same as the reference signer, 389 ms start to end
+23:55:04 leaf  194: verifies, same as the reference signer, 549 ms start to end
+23:55:05 leaf  195: verifies, same as the reference signer, 349 ms start to end
+23:55:05 leaf  196: verifies, same as the reference signer, 320 ms start to end
+23:55:06 leaf  197: verifies, same as the reference signer, 427 ms start to end
+23:55:07 leaf  198: verifies, same as the reference signer, 261 ms start to end
+23:55:08 leaf  199: verifies, same as the reference signer, 631 ms start to end
+23:55:08 leaf  200: verifies, same as the reference signer, 359 ms start to end
+Traceback (most recent call last):
+  File "/root/ledger/pq-repo/xmss_restart.py", line 97, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/root/ledger/pq-repo/xmss_restart.py", line 32, in main
+    s = sign(dev, seed, pp, root, e, os.urandom(MSG_LEN), log=log)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/pq-repo/xmss_bench.py", line 180, in sign
+    _, sw, t_finish = call(dev, 0x22, c.to_bytes(4, "big"), p1=1 if skip else 0)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/pq-repo/xmss_bench.py", line 98, in call
+    out, sw = dev.exchange(apdu(ins, data, p1))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/pq-repo/xmss_bench.py", line 87, in exchange
+    return bytes(self.d.exchange(apdu, timeout=60)), 0x9000
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/ledger/venv/lib/python3.12/site-packages/ledgerblue/comm.py", line 122, in exchange
+    raise BaseException("Error while writing")
+BaseException: Error while writing
+23:55:09 done: exit 0
+23:55:09 sign ended

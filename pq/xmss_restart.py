@@ -12,7 +12,7 @@ import statistics
 import sys
 import time
 
-from xmss_bench import FIRST, LAST, Tcp, Usb, after_record, call, describe, finish_and_check, load, record, sign, tool
+from xmss_bench import FIRST, LAST, MSG_LEN, Tcp, Usb, after_record, call, describe, finish_and_check, load, record, sign, tool
 
 LOG = os.environ.get("XMSS_LOG", "xmss-sign-log.txt")
 
@@ -29,7 +29,7 @@ def main():
             for _ in range(int(rest[1])):
                 if e > LAST:
                     break
-                s = sign(dev, seed, pp, root, e, os.urandom(36), log=log)
+                s = sign(dev, seed, pp, root, e, os.urandom(MSG_LEN), log=log)
                 timing = f", {s['total'] * 1e3:.0f} ms start to end" if "total" in s else ""
                 print(f"{time.strftime('%H:%M:%S')} leaf {e:4}: {describe(s)}{timing}", flush=True)
                 if "total" in s:
@@ -58,7 +58,7 @@ def main():
                 logged.setdefault(int(f[1]), ("", ""))
     print(f"the log's last start: leaf {max(logged) if logged else None}", flush=True)
     e, m = r["e"], r["msg"]
-    _, sw, _ = call(dev, 0x21, e.to_bytes(4, "big") + os.urandom(36))
+    _, sw, _ = call(dev, 0x21, e.to_bytes(4, "big") + os.urandom(MSG_LEN))
     checks.append((f"refuses another message at leaf {e}", sw == 0x6986, sw))
     _, sw, _ = call(dev, 0x21, (e - 1).to_bytes(4, "big") + m)
     checks.append((f"refuses leaf {e - 1}, below it", sw == 0x6986, sw))
@@ -86,7 +86,7 @@ def main():
         n = e + 1 + k
         if n > LAST:
             break
-        s = sign(dev, seed, pp, root, n, os.urandom(36))
+        s = sign(dev, seed, pp, root, n, os.urandom(MSG_LEN))
         timing = f", {s['total'] * 1e3:.0f} ms start to end" if "total" in s else ""
         print(f"leaf {n:4}: {describe(s)}{timing}", flush=True)
         bad += "error" in s or s["verdict"] != "verifies" or not s["same"]

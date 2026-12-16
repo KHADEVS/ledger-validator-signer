@@ -1,25 +1,26 @@
 /*
  * XMSS Bench: the device's part of a leanXMSS signature (leanEthereum/leanVM, crates/lean_xmss,
- * "leanXMSS:n18:h32:w4v72T147"), with the randomizer search left to the host.
+ * "leanXMSS:h32w4T160", as in the specification, ethereum/lean-xmss), with the randomizer search left to
+ * the host.
  *
  * In leanXMSS the signer tries randomizers R = R_0 + c, c = 0, 1, ..., until the message digest
- * Keccak-256(R | P | root | FRAME | M | BE32(e)) is a codeword (its 72 two-bit digits sum to 147):
- * about 130,000 trials. The digest's input holds no secret, and R_0 = Keccak-256(SK.prf | P | FRAME |
+ * Keccak-256(R | P | root | FRAME | M | BE32(e)) is a codeword (its 80 two-bit digits sum to 160):
+ * about 84,000 trials. The digest's input holds no secret, and R_0 = Keccak-256(SK.prf | P | FRAME |
  * M | BE32(e)) ends up in the signature anyway (as R_0 + c). So the device gives R_0, the host
  * searches c, and the device checks the codeword and opens its one-time key there: one SHAKE256 for
- * the chains' starts and 147 chain steps.
+ * the chains' starts and 160 chain steps.
  *
  * A digit of 3 opens its chain at the chain's end, which is public: part of the one-time public key
- * the leaf hashes. About 31 of the 72 digits are 3. A host that keeps the chain ends of its leaves
- * can ask the device to leave those chains out: about 53 chain steps instead of 147, and 750 bytes
- * out instead of 1,314. The signature the host puts together is the same.
+ * the leaf hashes. About 34 of the 80 digits are 3. A host that keeps the chain ends of its leaves
+ * can ask the device to leave those chains out: about 59 chain steps instead of 160, and 950 bytes
+ * out instead of 1,620. The signature the host puts together is the same.
  *
- *   INS 0x20  LOAD    S (32) | P (18) | SK.prf (32) | root (18): a TEST key, sent in the clear.
+ *   INS 0x20  LOAD    S (32) | P (20) | SK.prf (32) | root (20): a TEST key, sent in the clear.
  *                     The first load binds the app to that key, all four values, in flash: after it,
  *                     only that key loads, and its leaf record stays through restarts and power cuts.
  *                     Another key needs the app reinstalled, which empties its flash.
  *                     A measuring tool, never for a key that matters.
- *   INS 0x21  START   BE32(e) | M (36)          -> R_0 (18)
+ *   INS 0x21  START   BE32(e) | M (40)          -> R_0 (20)
  *                     Reserves leaf e for M in flash before R_0 leaves: a host that could have R_0 for
  *                     many messages at one leaf would choose among all their codewords. Refused for a
  *                     leaf below the record's, or for another message at the record's leaf.
@@ -28,13 +29,13 @@
  *                     Refused if the digest under R_0 + c is not a codeword. The c is written to
  *                     flash before any of the signature exists; the same c again gives the same
  *                     signature (a lost answer), another c at that leaf is refused.
- *   INS 0x23  GET     P1 = chunk k              -> bytes 250 k .. of R (18) | the chain values, 18 bytes
- *                     each, in order: all 72, or those whose digit is not 3
+ *   INS 0x23  GET     P1 = chunk k              -> bytes 250 k .. of R (20) | the chain values, 20 bytes
+ *                     each, in order: all 80, or those whose digit is not 3
  *   INS 0x24  VRF     seed (32): a TEST leanVRF key (leanVM crates/lean_vrf), sent in the clear
- *   INS 0x25  REVEAL  BE32(i)                   -> secret i (36): the 36 bytes at 36 (i mod 1024) of
+ *   INS 0x25  REVEAL  BE32(i)                   -> secret i (40): the 40 bytes at 40 (i mod 1024) of
  *                     SHAKE256("VRF_SECRET" | seed | LE64(i / 1024)); the host holds the tree's path.
  *   INS 0x26  RECORD                            -> the record, all public: bound (1) | used (1) | BE32(e) |
- *                     M (36) | signed (1) | BE32(c)
+ *                     M (40) | signed (1) | BE32(c)
  *   INS 0x27  BENCH   P1 = implementation, BE32(n) -> 8 bytes of the state after n permutations of zero
  *   INS 0x28  USE     P1 = implementation of Keccak-f[1600] for everything after: 0 the compact loop
  *                     of the reference code, 1 XKCP's ARMv7-M assembly (the default)
@@ -55,17 +56,17 @@
 #include "glyphs.h"
 
 #define CLA 0xE0
-#define N 18
-#define V 72
-#define TARGET_SUM 147
-#define MSG_LEN 36
+#define N 20
+#define V 80
+#define TARGET_SUM 160
+#define MSG_LEN 40
 #define SEED_LEN 32
 #define PRF_LEN 32
 #define ADRS_LEN 22
 #define OUT_LEN (N + V * N)
 #define KEY_LEN (SEED_LEN + N + PRF_LEN + N)
 #define CHUNK 250
-/* The host's c must be below 2^21: about 16 admissible ones on average, none with probability e^-16. */
+/* The host's c must be below 2^21: about 25 admissible ones on average, none with probability e^-25. */
 #define BOUND (1u << 21)
 
 #define ADRS_CHAIN 0
@@ -82,9 +83,9 @@
 #define SW_BAD_INS 0x6D00
 #define SW_BAD_CLA 0x6E00
 
-/* FIPS 205's pure framing of the context: 0 | 26 | "leanXMSS:n18:h32:w4v72T147". */
-static const uint8_t FRAME[28] = {0, 26, 'l', 'e', 'a', 'n', 'X', 'M', 'S', 'S', ':', 'n', '1', '8',
-                                  ':', 'h', '3', '2', ':', 'w', '4', 'v', '7', '2', 'T', '1', '4', '7'};
+/* FIPS 205's pure framing of the context: 0 | 18 | "leanXMSS:h32w4T160", one 20-byte value. */
+static const uint8_t FRAME[20] = {0,   18,  'l', 'e', 'a', 'n', 'X', 'M', 'S', 'S',
+                                  ':', 'h', '3', '2', 'w', '4', 'T', '1', '6', '0'};
 
 UX_STEP_NOCB(ux_ready_step, pnn, {&C_logo, "XMSS Bench", "is ready"});
 UX_STEP_NOCB(ux_note_step, bn, {"Test keys only", "never real funds"});
@@ -282,7 +283,7 @@ static void adrs(uint8_t a[ADRS_LEN], uint8_t typ, uint32_t e, uint32_t w2, uint
     be32(a + 18, w3);
 }
 
-/* Th(P, A, x) = the first 18 bytes of Keccak-256(P | A | x), x one 18-byte value: one step of a chain. */
+/* Th(P, A, x) = the first 20 bytes of Keccak-256(P | A | x), x one 20-byte value: one step of a chain. */
 static void chain_step(uint8_t value[N], uint32_t e, uint32_t i, uint32_t j) {
     uint8_t in[N + ADRS_LEN + N], h[32];
     memcpy(in, g.pp, N);
@@ -292,7 +293,7 @@ static void chain_step(uint8_t value[N], uint32_t e, uint32_t i, uint32_t j) {
     memcpy(value, h, N);
 }
 
-/* (r + c) mod 2^144, both big-endian. */
+/* (r + c) mod 2^160, both big-endian. */
 static void plus(const uint8_t r[N], uint32_t c, uint8_t out[N]) {
     uint32_t carry = c;
     for (int k = N - 1; k >= 0; k--) {
@@ -307,14 +308,14 @@ static const record_t *record(void) {
 }
 
 static int reveal(uint32_t i) {
-    uint8_t in[10 + SEED_LEN + 8], secret[36];
+    uint8_t in[10 + SEED_LEN + 8], secret[40];
     uint64_t b = i / 1024;
     memcpy(in, "VRF_SECRET", 10);
     memcpy(in + 10, g.vrf_seed, SEED_LEN);
     for (int k = 0; k < 8; k++) {
         in[10 + SEED_LEN + k] = (uint8_t) (b >> (8 * k));
     }
-    sponge_slice(in, sizeof(in), 0x1F, 36 * (size_t) (i % 1024), secret, sizeof(secret));
+    sponge_slice(in, sizeof(in), 0x1F, 40 * (size_t) (i % 1024), secret, sizeof(secret));
     for (volatile uint8_t *p = in; p < in + sizeof(in); p++) {
         *p = 0;
     }
@@ -390,7 +391,7 @@ static int finish(uint32_t c, int skip_ends) {
         rec.c = c;
         nvm_write((void *) &N_rec, &rec, sizeof(rec));
     }
-    /* The chains' starts: SHAKE256(P | ADRSc(WOTS_PRF, e) | S), 72 values of 18 bytes, read as far as
+    /* The chains' starts: SHAKE256(P | ADRSc(WOTS_PRF, e) | S), 80 values of 20 bytes, read as far as
      * the last chain that is sent. */
     uint32_t chains = V;
     if (skip_ends) {
@@ -442,7 +443,7 @@ static int dispatch(const command_t *cmd) {
             uint8_t pk[2 * N], key_hash[32];
             memcpy(pk, cmd->data + SEED_LEN, N);
             memcpy(pk + N, cmd->data + SEED_LEN + N + PRF_LEN, N);
-            /* S | P | SK.prf | root is 100 bytes, shorter than the rate. */
+            /* S | P | SK.prf | root is 104 bytes, shorter than the rate. */
             sponge(cmd->data, KEY_LEN, 0x01, key_hash, sizeof(key_hash));
             const record_t *now = record();
             if (now->bound &&
