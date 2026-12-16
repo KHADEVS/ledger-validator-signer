@@ -59,8 +59,9 @@ codewords, `K` the number of admissible values below the bound:
 | **2^21** (used) | **24.9** | **4.6** | **1.6e-11** |
 | 2^22 | 49.7 | 5.6 | 2.5e-22 |
 
-With `2^21`, `K` is Poisson with mean 24.9, and `P(K >= 64)` is about `4.2e-11`. Counted on the
-first three signatures of each run here, on the chip and in the emulator, K was between 20 and 29.
+With `2^21`, `K` is Poisson with mean 24.9, and `P(K >= 64)` is about `4.2e-11`. In the chip run
+at these parameters, the host counted `K` for three signatures: 25, 25 and 29
+([run](runs/2026-12-15-chip-5.txt)).
 
 The specification proves (in Lean 4) strong unforgeability at 159 bits: in its most conservative
 counting, a classical adversary with budget `q` forges with probability at most `(q + 126) / 2^159`.
@@ -152,11 +153,12 @@ checked with `lean_xmss::verify` and compared with `lean_xmss::sign` ([run](runs
 - **The first signature after loading the key: 306.7 ms**, against a median of 307.5 ms for its
   30. The device rebuilds nothing; the host keeps the public tree.
 - **All 17 behaviour checks pass:**
-  - refused: another message at a signed leaf, a lower leaf, and a second message at a leaf only
-    started;
+  - refused: another message at a signed leaf, and a lower leaf;
+  - started a new leaf, then refused a second message at it, a leaf only started;
   - the same `R_0` for the same message;
   - refused: a `c` that isn't a codeword, `c = 2^21`, and a FINISH that is neither every chain
     nor the 3s left out;
+  - signed at the least `c`, the 3s left out;
   - the same signature for the same `c`, and with every chain the chain ends the host put back;
   - refused: another admissible `c`;
   - after a new START of the same message, only the recorded `c`;
