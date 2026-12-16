@@ -67,7 +67,8 @@ typedef struct {
  * on the Nano X (PAGE_SIZE in the SDK's linker scripts). A write cut by a power loss can leave
  * its whole page unreadable, with everything else that the page holds. So whatever is written at
  * a moment of its own has pages to itself: the settings, the import key, the states of the
- * derived keys, each share, and each of the two copies of each record.
+ * derived keys, the mark of their first start, each share, and each of the two copies of each
+ * record.
  */
 #define FLASH_PAGE 512
 
@@ -83,6 +84,14 @@ typedef struct {
 } states_t;
 _Static_assert(sizeof(states_t) == MAX_KEYS + 4, "the states, then their check");
 _Static_assert(sizeof(states_t) <= FLASH_PAGE, "on one page");
+
+/*
+ * Written before the states the first time a derived key starts on this install, and never
+ * written again, so that no cut write can reach it afterwards. A page of states whose check fails
+ * then reads as keys stopped by a cut write, not as a new install, and the first screen says that
+ * the keys need their records back. (Zealynx.)
+ */
+#define STARTED_ONCE 0x4B455953 /* "KEYS" */
 
 typedef struct {
     union {
@@ -106,6 +115,10 @@ typedef struct {
         uint8_t state_page[FLASH_PAGE];
     };
     union {
+        uint32_t started_once; /* STARTED_ONCE once a derived key has started */
+        uint8_t started_page[FLASH_PAGE];
+    };
+    union {
         share_t share;
         uint8_t page[FLASH_PAGE];
     } shares[MAX_SHARES];
@@ -115,8 +128,8 @@ typedef struct {
     } marks[SLOTS][2];
 } nv_t;
 
-#define NV_PAGES (3 + MAX_SHARES + 2 * SLOTS)
-_Static_assert(offsetof(nv_t, shares) == 3 * FLASH_PAGE, "settings, import key, states");
+#define NV_PAGES (4 + MAX_SHARES + 2 * SLOTS)
+_Static_assert(offsetof(nv_t, shares) == 4 * FLASH_PAGE, "settings, import key, states, started once");
 _Static_assert(sizeof(((nv_t *) 0)->shares[0]) == FLASH_PAGE, "a page for each share");
 _Static_assert(sizeof(((nv_t *) 0)->marks[0][0]) == FLASH_PAGE, "a page for each copy");
 _Static_assert(sizeof(nv_t) == NV_PAGES * FLASH_PAGE, "nothing between the pages");
@@ -209,24 +222,37 @@ static uint32_t check_of(const mark_t *m) {
     return fnv1a(m, offsetof(mark_t, check));
 }
 
-/* The states of the derived keys; all KEY_NEW when their check does not match. */
-static void read_states(states_t *s) {
+/* The states of the derived keys; all KEY_NEW, and false, when their check does not match. */
+static bool read_states(states_t *s) {
     memcpy(s, (const void *) &N_nv.states, sizeof(*s));
     if (s->check != fnv1a(s->state, sizeof(s->state))) {
         memset(s->state, KEY_NEW, sizeof(s->state));
+        return false;
     }
+    return true;
+}
+
+/* Keys started on this install whose page of states no longer reads: they sign nothing until
+ * their records come back. Until the page is written again, at the next start or import. */
+bool keys_need_records(void) {
+    states_t s;
+    return N_nv.started_once == STARTED_ONCE && !read_states(&s);
 }
 
 static uint8_t key_state(uint32_t key) {
     states_t s;
-    read_states(&s);
+    (void) read_states(&s);
     return s.state[key];
 }
 
-/* The whole page in one write, with its check. */
+/* The whole page in one write, with its check, after the mark of a first start. */
 static void set_key_state(uint32_t key, uint8_t state) {
     states_t s;
-    read_states(&s);
+    if (N_nv.started_once != STARTED_ONCE) {
+        uint32_t once = STARTED_ONCE;
+        nvm_write((void *) &N_nv.started_once, &once, sizeof(once));
+    }
+    (void) read_states(&s);
     s.state[key] = state;
     s.check = fnv1a(s.state, sizeof(s.state));
     nvm_write((void *) &N_nv.states, &s, sizeof(s));
@@ -1701,6 +1727,8 @@ int handler_reset(void) {
         nvm_write((void *) &N_nv.shares[i].share, &none, sizeof(none));
     }
     states_t started;
+    uint32_t once = STARTED_ONCE;
+    nvm_write((void *) &N_nv.started_once, &once, sizeof(once));
     memset(started.state, KEY_SIGNING, sizeof(started.state));
     started.check = fnv1a(started.state, sizeof(started.state));
     nvm_write((void *) &N_nv.states, &started, sizeof(started));

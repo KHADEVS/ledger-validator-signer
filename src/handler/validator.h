@@ -59,6 +59,8 @@ int handler_import_share(const uint8_t *data);
 int handler_start_key(const uint8_t *d, size_t len);
 int handler_export_record(uint32_t key);
 int handler_import_record(const uint8_t *data);
+/* Derived keys started on this install have lost their states to a cut write. */
+bool keys_need_records(void);
 
 #ifdef TEST_BUILD
 int handler_import_mark(const uint8_t *data);

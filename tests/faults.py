@@ -84,15 +84,15 @@ FAULTS = [
      "memcpy(raw + 16, (const void *) N_nv.shares[key - MAX_KEYS].share.secret, 32);",
      "memcpy(raw + 16, (const void *) N_nv.shares[0].share.secret, 32);"),
     ("derived key: signs without having been started",
-     "if (*key < MAX_KEYS && N_nv.key_state[*key] != KEY_SIGNING) {", "if (0) {"),
+     "        if (state != KEY_SIGNING) {\n            return state == KEY_STOPPED", "        if (0) {\n            return state == KEY_STOPPED"),
     ("derived key: started without asking", "    g_pending = true;\n    ui_confirm(3, start_choice);",
      "    g_pending = true;\n    start_choice(true);"),
     ("derived key: keeps signing after its record was exported",
-     "    nvm_write((void *) &N_nv.key_state[g_record.key], &state, 1);\n"
-     "    if (N_nv.key_state[g_record.key] != KEY_STOPPED) {\n"
+     "    set_key_state(g_record.key, KEY_STOPPED);\n"
+     "    if (key_state(g_record.key) != KEY_STOPPED) {\n"
      "        io_send_sw(SW_BAD_STATE);\n"
      "        return;\n"
-     "    }\n", "    (void) state;\n"),
+     "    }\n", ""),
     ("derived key: record exported without asking", "    g_pending = true;\n    ui_confirm(3, export_choice);",
      "    g_pending = true;\n    export_choice(true);"),
     ("derived key: an export is taken without its tag being checked",
@@ -113,6 +113,13 @@ FAULTS = [
     ("deposit: credentials that allow no withdrawal are taken", "if (c[0] > 0x02 ||", "if (c[0] > 0x03 ||"),
     ("deposit: another network's genesis fork version is taken",
      "if (known != NULL && memcmp(known->genesis_version, d + 4, 4) != 0) {", "if (0) {"),
+    ("key states: the screen never says that the keys need their records back",
+     "N_nv.started_once == STARTED_ONCE && !read_states(&s)", "false && !read_states(&s)"),
+    ("key states: a new install is taken for keys that need their records back",
+     "N_nv.started_once == STARTED_ONCE && !read_states(&s)", "!read_states(&s)"),
+    ("key states: a start does not write the mark of a first start",
+     "        nvm_write((void *) &N_nv.started_once, &once, sizeof(once));\n    }\n    (void) read_states(&s);",
+     "        (void) once;\n    }\n    (void) read_states(&s);"),
     ("a question left on the screen waits for ever", "if (g_done != NULL && ++g_ticks >= WAIT_TICKS) {",
      "if (0) {", "src/ui/confirm_bagl.c"),
 ]

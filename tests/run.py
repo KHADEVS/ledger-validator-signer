@@ -83,6 +83,9 @@ BEFORE_ELECTRA, ELECTRA, GLOAS = 0, 1, 3  # how an aggregate is laid out and has
 MAINNET = bytes.fromhex("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95")
 HOODI = bytes.fromhex("212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f")
 SEPOLIA = bytes.fromhex("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078")
+# The app's first screen: as usual, or once derived keys have lost their states to a cut write.
+NEED_RECORDS = "Keys need their / records back"
+HOME = ("is ready", NEED_RECORDS)
 
 
 class Emulator:
@@ -158,12 +161,13 @@ class Emulator:
         return " / ".join(e["text"] for e in json.loads(raw)["events"])
 
     def wait_screen(self, text, seconds=2):
-        """The screen once it shows text, or as it is after seconds: the app draws its next screen
-        just after it answers, a tenth of a second later in the emulator."""
+        """The screen once it shows text, or one of a tuple of texts, or as it is after seconds: the
+        app draws its next screen just after it answers, a tenth of a second later in the emulator."""
         end = time.monotonic() + seconds
+        texts = text if isinstance(text, tuple) else (text,)
         while True:
             shown = self.screen()
-            if text in shown or time.monotonic() > end:
+            if any(t in shown for t in texts) or time.monotonic() > end:
                 return shown
             time.sleep(0.1)
 
@@ -1087,7 +1091,7 @@ def ask(emu, ins, data, choice="Approve"):
     """A command that waits for a press: the answer, the status, and what the screens showed."""
     emu.write(ins, data)
     for _ in range(100):  # the device derives a key before it shows anything
-        if "is ready" not in emu.screen():
+        if not any(t in emu.screen() for t in HOME):
             break
         time.sleep(0.1)
     seen = emu.choose(choice)
@@ -1131,6 +1135,8 @@ def test_record():
         return blob[:at] + bytes([blob[at] ^ 1]) + blob[at + 1:]
 
     emu = Emulator(started=False)
+    check("record: after an install the first screen is the usual one, though no key's states can be read yet",
+          "is ready" in emu.wait_screen(HOME, 10))
     check("record: no export before a network is enabled", emu.send(EXPORT, number)[1] == NOT_ENABLED)
     assert emu.enable(root)[0] == 0x9000
     check("record: after an install, a derived key signs no duty", nothing_signed(emu, NOT_STARTED))
@@ -1292,8 +1298,8 @@ def tool(emu, args, choice="Approve"):
     """The daemon run for one of its commands on a key's record, and the press it waits for: its
     exit code, what it printed, what it wrote to stderr, and the screens of the question, if any."""
     # An emulator just started may not have drawn its first screen yet: the question is the first
-    # screen after "is ready", and a press before it lands on the app's menu.
-    emu.wait_screen("is ready", 10)
+    # screen after it, and a press before it lands on the app's menu.
+    emu.wait_screen(HOME, 10)
     emu.sock.close()  # the daemon takes the device for the length of the command
     proc = subprocess.Popen([os.environ["DAEMON"], "--device", f"127.0.0.1:{emu.apdu}"] + args,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1302,7 +1308,7 @@ def tool(emu, args, choice="Approve"):
         if proc.poll() is not None:
             break
         shown = emu.screen()
-        if shown and "is ready" not in shown:
+        if shown and not any(t in shown for t in HOME):
             seen = emu.choose(choice)
             break
         time.sleep(0.1)
@@ -1430,11 +1436,14 @@ def test_power_cut():
         """The pages of the two copies of a record, from the votes they hold."""
         return [page_of(data, struct.pack("<QQ", *pair)) for pair in (older, latest)]
 
-    def restart(spoiled, fill=lambda page: b"\xff" * PAGE):
-        """The emulator again, on the flash it saved, where these pages can't be read."""
+    def restart(spoiled, fill=lambda page: b"\xff" * PAGE, installed=()):
+        """The emulator again, on the flash it saved, where these pages can't be read, and those of
+        `installed` are as an install leaves them."""
         data = bytearray(clean)
         for start in spoiled:
             data[start:start + PAGE] = fill(bytes(data[start:start + PAGE]))
+        for start in installed:
+            data[start:start + PAGE] = bytes(PAGE)
         open(path, "wb").write(data)
         return Emulator(fresh=False)
 
@@ -1476,6 +1485,8 @@ def test_power_cut():
              ("half written", lambda page: bytes(b if i % 2 else 0xFF for i, b in enumerate(page))))
     for name, fill in fills:
         emu = restart([older], fill)
+        check(f"power cut: a copy of a record left {name} changes nothing on the first screen",
+              "is ready" in emu.wait_screen(HOME, 10))
         ok = (emu.send(MARK, number) == record and votes(emu, key, (11, 12), (10, 13), (3, 4)) == [SLASHABLE] * 3
               and votes(emu, witness, (20, 21)) == [SLASHABLE])
         check(f"power cut: the page being written is left {name}: the record is the one before the write", ok)
@@ -1495,6 +1506,8 @@ def test_power_cut():
     check("power cut: the states of the derived keys have a page to themselves, with a check", alone(state_page))
     for name, fill in fills:
         emu = restart([state_page], fill)
+        check(f"power cut: the page of states left {name}: the first screen says that the keys need their records back",
+              emu.wait_screen(HOME, 10) == NEED_RECORDS)
         answers = votes(emu, key, (12, 13)) + votes(emu, witness, (21, 22)) + votes(emu, kept, (32, 33)) + [
             emu.send(EXPORT, number)[1], emu.send(EXPORT, struct.pack(">I", kept))[1]]
         ok = (answers == [NOT_STARTED] * 5 and emu.send(MARK, number) == (record[0][:32] + b"\0", 0x9000)
@@ -1512,6 +1525,31 @@ def test_power_cut():
           sw == 0x9000 and plain(shown(seen, "Votes")) == "source31,target32"
           and votes(emu, kept, (31, 32), (32, 33)) == [SLASHABLE, 0x9000], str(seen))
     check("power cut: a key not started again still signs nothing", votes(emu, witness, (21, 22)) == [NOT_STARTED])
+    check("power cut: once the page of states is written again, the first screen is the usual one",
+          "is ready" in emu.wait_screen(HOME))
+    emu.stop()
+
+    # The mark of a first start: written once, on a page of its own, before the first state. A cut
+    # of that write leaves the page of states as the install left it.
+    once = page_of(clean, struct.pack("<I", 0x4B455953))
+    check("power cut: the mark of a first start has a page to itself", alone(once))
+    for name, fill in fills:
+        emu = restart([once], fill, installed=[state_page])
+        check(f"power cut: the first start cut in the write of its mark, left {name}: the first screen is the "
+              "usual one, and no derived key signs", "is ready" in emu.wait_screen(HOME, 10)
+              and votes(emu, key, (12, 13)) + votes(emu, witness, (21, 22)) == [NOT_STARTED] * 2)
+        if name != fills[-1][0]:
+            emu.stop()
+    sw = ask(emu, START, number)[1]
+    check("power cut: a press starts the key, from the record it kept",
+          sw == 0x9000 and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000])
+    emu.stop()
+    data = bytearray(open(path, "rb").read())
+    data[state_page:state_page + PAGE] = b"\xff" * PAGE
+    open(path, "wb").write(data)
+    emu = Emulator(fresh=False)
+    check("power cut: that start wrote the mark: a page of states spoiled after it brings the warning",
+          emu.wait_screen(HOME, 10) == NEED_RECORDS and votes(emu, key, (13, 14)) == [NOT_STARTED])
     emu.stop()
 
     # Not what one cut leaves: no copy of these records can be read any more.
