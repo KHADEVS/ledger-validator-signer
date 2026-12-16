@@ -24,7 +24,7 @@ On 2026-12-15, on a Nano S Plus with OS 1.7.0, version 0.0.5 of the app, at the 
 | Full leanXMSS key, all 2^32 leaves, measured | 4 h 44 min on the 16 threads of the same computer (4 h 13 min at the parameters before); 64 signatures from leaf 0 to the last one verify |
 | Full keys on one thread | about 43 hours for leanXMSS, 35 minutes for leanVRF, extrapolated from keys over 2^20 leaves (38.0 s and 0.51 s) |
 
-The four ways, 30 signatures each, are in [HOST-SEARCH.md](HOST-SEARCH.md#what-the-device-measured-nano-s-plus-os-170-2026-12-15). The app also passed seventeen checks of what it must refuse and what it must give again. It refused:
+The four ways, 30 signatures each, are in [HOST-SEARCH.md](HOST-SEARCH.md#what-the-device-measured-nano-s-plus-os-170-2026-12-15). The app also passed seventeen checks of what it must refuse, sign or give again. It refused:
 
 - another message at a leaf already signed;
 - a leaf below it;
