@@ -29,10 +29,18 @@
 \*
 \* st is the key's byte on the page of states, and ok whether the page's check matches. The code
 \* reads a state through its check (Checked): a page whose check fails reads "new" for every key.
-\* Outside "unchecked_sign", a cut write of the page is taken as caught at once and leaves the
-\* key "new", so ok stays TRUE. In "unchecked_sign" a cut leaves any byte and a check that fails,
-\* and a duty reads the byte without the check, while the start, the export and the import
-\* still read it through the check.
+\* A new install's page, all zeros, fails its check too. A cut write of the page leaves a check
+\* that fails, and the byte, read only through the check, is kept as "new". In "unchecked_sign" a
+\* cut leaves any byte, and a duty reads the byte without the check, while the start, the export
+\* and the import still read it through the check. In "unchecked_states" there is no check.
+\*
+\* mark is whether the page of the mark holds it. set_key_state writes the mark before the first
+\* write over a page of states that reads, and never again. The first screen says that the keys
+\* need their records back when the mark is there and the page of states doesn't read (Warning).
+\* held is no flash: whether a write of the page of states has landed on this install, so whether
+\* the page has held a started key. WarnsTrue and WarnsCut say that the screen says it exactly
+\* when such a page no longer reads. The variants "mark_at_start", "mark_after", "mark_on_states"
+\* and "no_mark" each plant one fault in the mark.
 
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -46,7 +54,11 @@ Variants == {"built",
              "sign_first",       \* the signature leaves before the record is written
              "one_copy",         \* the record written over its only copy
              "first_copy",       \* the first valid copy read, not the latest
-             "unchecked_sign"}   \* a duty signed on the key's byte, without the page's check
+             "unchecked_sign",   \* a duty signed on the key's byte, without the page's check
+             "mark_at_start",    \* the mark before any first write of the page, as in commit 4b8c9a3
+             "mark_after",       \* the mark after the write of the page of states
+             "mark_on_states",   \* the mark on the page of states, where a cut write can take it
+             "no_mark"}          \* the warning on the page's check alone
 
 ASSUME Variant \in Variants
 ASSUME CutState \in {"erased", "any"}
@@ -67,6 +79,9 @@ CutStates ==
     ELSE IF CutState = "erased" THEN {"new", "other"}
     ELSE States
 
+(* Whether a new install's page of states matches its check: only where there is none. *)
+FreshOk == Variant = "unchecked_states"
+
 (* A page of the record: blank as an install leaves it, unreadable, or a valid copy. *)
 Page(k, s, a, src, tgt, b, sl) ==
     [kind |-> k, seq |-> s, a |-> a, src |-> src, tgt |-> tgt, b |-> b, slot |-> sl]
@@ -84,6 +99,8 @@ VARIABLES page,       \* the two copies
           last,       \* the last copy a write completed on this install (for LastRead only)
           st,         \* the key's byte on the page of states, on this install
           ok,         \* whether the page of states matches its check
+          mark,       \* whether the page of the mark holds it, on this install
+          held,       \* whether a write of the page of states has landed on this install
           signed,     \* every message the key signed, on every install
           exports,    \* every export a person holds
           lastExport, \* the latest of them
@@ -91,7 +108,7 @@ VARIABLES page,       \* the two copies
           started,    \* PERSON: a start or an import was tried on this install
           exported    \* PERSON: an export came out since the last such try
 
-vars == <<page, last, st, ok, signed, exports, lastExport, install, started, exported>>
+vars == <<page, last, st, ok, mark, held, signed, exports, lastExport, install, started, exported>>
 
 (* read_states: the key's state as the code reads it, through the page's check. *)
 Checked == IF ok THEN st ELSE "new"
@@ -101,14 +118,34 @@ ForDuty == IF Variant = "unchecked_sign" THEN st ELSE Checked
 
 (* A write of the page of states cut short. *)
 CutWrite ==
-    IF Variant = "unchecked_sign" THEN st' \in CutStates /\ ok' = FALSE
-    ELSE st' \in CutStates /\ UNCHANGED ok
+    IF Variant = "unchecked_states" THEN st' \in CutStates /\ UNCHANGED ok
+    ELSE st' \in CutStates /\ ok' = FALSE
 
-(* set_key_state(to): the write lands, is cut before it starts, or is cut short. *)
-StateWrite(to) ==
-    \/ st' = to /\ ok' = TRUE
-    \/ UNCHANGED <<st, ok>>
-    \/ CutWrite
+(* The mark once set_key_state has written it, before the page of states: when the page reads. *)
+MarkBefore ==
+    CASE Variant = "mark_at_start" -> TRUE
+      [] Variant = "mark_after"    -> mark
+      [] OTHER                     -> mark \/ ok
+
+(* set_key_state(to), for this key, or for another key with to = Checked. The write of the page
+   lands; or the power goes before it starts, in the write of the mark or after it; or the write
+   of the page is cut short. *)
+Landed(to) ==
+    /\ st' = to
+    /\ ok' = TRUE
+    /\ held' = TRUE
+    /\ IF Variant = "mark_after" THEN mark' \in {mark, TRUE} ELSE mark' = MarkBefore
+
+Unwritten ==
+    /\ UNCHANGED <<st, ok, held>>
+    /\ mark' \in {mark, MarkBefore}
+
+Torn ==
+    /\ CutWrite
+    /\ UNCHANGED held
+    /\ IF Variant = "mark_on_states" THEN mark' \in {FALSE, MarkBefore} ELSE mark' = MarkBefore
+
+StateWrite(to) == Landed(to) \/ Unwritten \/ Torn
 
 -----------------------------------------------------------------------------
 (* load_mark *)
@@ -176,7 +213,7 @@ SignVote(s, t, d) ==
        /\ \/ Write(n) /\ signed' = signed \cup {v}
           \/ Write(n) /\ UNCHANGED signed
           \/ Cut(n) /\ signed' = IF Variant = "sign_first" THEN signed \cup {v} ELSE signed
-       /\ UNCHANGED <<st, ok, exports, lastExport, install, started, exported>>
+       /\ UNCHANGED <<st, ok, mark, held, exports, lastExport, install, started, exported>>
 
 SignBlock(sl, d) ==
     LET m == Latest
@@ -188,7 +225,7 @@ SignBlock(sl, d) ==
        /\ \/ Write(n) /\ signed' = signed \cup {k}
           \/ Write(n) /\ UNCHANGED signed
           \/ Cut(n) /\ signed' = IF Variant = "sign_first" THEN signed \cup {k} ELSE signed
-       /\ UNCHANGED <<st, ok, exports, lastExport, install, started, exported>>
+       /\ UNCHANGED <<st, ok, mark, held, exports, lastExport, install, started, exported>>
 
 -----------------------------------------------------------------------------
 (* What a person does on the device's screen. A write of the state lands, is cut before it
@@ -210,7 +247,7 @@ StartFloor(f) ==
     IN /\ Checked \notin {"signing", "stopped"}
        /\ Readable
        /\ Covers(Raise(Latest, f), signed)   \* PERSON: a floor at or above what the key signed
-       /\ \/ Cut(n) /\ UNCHANGED <<st, ok>>
+       /\ \/ Cut(n) /\ UNCHANGED <<st, ok, mark, held>>
           \/ Write(n) /\ StateWrite("signing")
        /\ started' = TRUE
        /\ exported' = FALSE
@@ -223,8 +260,7 @@ Export ==
         e == [a |-> m.a, src |-> m.src, tgt |-> m.tgt, b |-> m.b, slot |-> m.slot, inst |-> install]
     IN /\ IF Variant = "unchecked_states" THEN st # "new" ELSE Checked \in {"signing", "stopped"}
        /\ Readable
-       /\ \/ /\ st' = "stopped"
-             /\ ok' = TRUE
+       /\ \/ /\ Landed("stopped")
              /\ exports' = exports \cup {e}
              /\ lastExport' = e
              /\ exported' = TRUE
@@ -237,7 +273,7 @@ Export ==
 Import(e) ==
     LET n == Stored(Raise(Latest, e))
     IN /\ e.inst = install \/ e = lastExport   \* PERSON: after an update, the last export
-       /\ \/ Cut(n) /\ UNCHANGED <<st, ok>>
+       /\ \/ Cut(n) /\ UNCHANGED <<st, ok, mark, held>>
           \/ Write(n) /\ StateWrite("signing")
        /\ started' = TRUE
        /\ exported' = FALSE
@@ -250,7 +286,9 @@ Update ==
     /\ page' = [i \in {0, 1} |-> BlankPage]
     /\ last' = BlankPage
     /\ st' = "new"
-    /\ ok' = TRUE
+    /\ ok' = FreshOk
+    /\ mark' = FALSE
+    /\ held' = FALSE
     /\ install' = install + 1
     /\ started' = FALSE
     /\ exported' = FALSE
@@ -259,16 +297,15 @@ Update ==
     /\ exports' = exports \cap {lastExport}
     /\ UNCHANGED <<signed, lastExport>>
 
-(* A write of the page of states for another key, cut short. *)
+(* A write of the page of states for another key, cut short, or before it starts. *)
 StatePageCut ==
-    /\ CutWrite
+    /\ Unwritten \/ Torn
     /\ UNCHANGED <<page, last, signed, exports, lastExport, install, started, exported>>
 
 (* A write of the page of states for another key that lands: this key's byte is written again as
    it was read, through the check. *)
 StatePageWrite ==
-    /\ st' = Checked
-    /\ ok' = TRUE
+    /\ Landed(Checked)
     /\ UNCHANGED <<page, last, signed, exports, lastExport, install, started, exported>>
 
 -----------------------------------------------------------------------------
@@ -277,7 +314,9 @@ Init ==
     /\ page = [i \in {0, 1} |-> BlankPage]
     /\ last = BlankPage
     /\ st = "new"
-    /\ ok = TRUE
+    /\ ok = FreshOk
+    /\ mark = FALSE
+    /\ held = FALSE
     /\ signed = {}
     /\ exports = {}
     /\ lastExport = NoExport
@@ -316,10 +355,22 @@ SigningCovers == Checked = "signing" /\ Readable => Covers(Latest, signed)
 (* load_mark reads the last copy a write completed, once one has. *)
 LastRead == last.kind = "valid" => Readable /\ Latest = last
 
+(* keys_need_records(): the first screen says that the keys need their records back. *)
+Warning == IF Variant = "no_mark" THEN ~ok ELSE mark /\ ~ok
+
+(* It says so only once the page of states has held a started key on this install: never on a new
+   install, nor after a first write cut short, which lost no started key... *)
+WarnsTrue == Warning => held
+
+(* ...and it says so whenever such a page no longer reads. *)
+WarnsCut == held /\ ~ok => Warning
+
 TypeOK ==
     /\ \A i \in {0, 1} : page[i].kind \in {"blank", "bad", "valid"}
     /\ st \in States
     /\ ok \in BOOLEAN
+    /\ mark \in BOOLEAN
+    /\ held \in BOOLEAN
     /\ install \in 0..MaxInstall
     /\ started \in BOOLEAN
     /\ exported \in BOOLEAN

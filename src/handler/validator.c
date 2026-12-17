@@ -67,7 +67,7 @@ typedef struct {
  * on the Nano X (PAGE_SIZE in the SDK's linker scripts). A write cut by a power loss can leave
  * its whole page unreadable, with everything else that the page holds. So whatever is written at
  * a moment of its own has pages to itself: the settings, the import key, the states of the
- * derived keys, the mark of their first start, each share, and each of the two copies of each
+ * derived keys, the mark that a key has started, each share, and each of the two copies of each
  * record.
  */
 #define FLASH_PAGE 512
@@ -86,10 +86,11 @@ _Static_assert(sizeof(states_t) == MAX_KEYS + 4, "the states, then their check")
 _Static_assert(sizeof(states_t) <= FLASH_PAGE, "on one page");
 
 /*
- * Written before the states the first time a derived key starts on this install, and never
- * written again, so that no cut write can reach it afterwards. A page of states whose check fails
- * then reads as keys stopped by a cut write, not as a new install, and the first screen says that
- * the keys need their records back. (Zealynx.)
+ * Written the first time the page of states is written over while it reads, so while it holds a
+ * started key, before that write, and never written again, so that no cut write can reach it
+ * afterwards. A page of states whose check fails then reads as keys stopped by a cut write, not as
+ * a new install or a first write cut short, and the first screen says that the keys need their
+ * records back. (Zealynx; formal/Record.tla checks that the screen says it exactly then.)
  */
 #define STARTED_ONCE 0x4B455953 /* "KEYS" */
 
@@ -245,14 +246,14 @@ static uint8_t key_state(uint32_t key) {
     return s.state[key];
 }
 
-/* The whole page in one write, with its check, after the mark of a first start. */
+/* The whole page in one write, with its check. Before the first write over a page that reads, the
+ * mark: the page holds a started key from then on. A first write that a cut spoils loses none. */
 static void set_key_state(uint32_t key, uint8_t state) {
     states_t s;
-    if (N_nv.started_once != STARTED_ONCE) {
+    if (read_states(&s) && N_nv.started_once != STARTED_ONCE) {
         uint32_t once = STARTED_ONCE;
         nvm_write((void *) &N_nv.started_once, &once, sizeof(once));
     }
-    (void) read_states(&s);
     s.state[key] = state;
     s.check = fnv1a(s.state, sizeof(s.state));
     nvm_write((void *) &N_nv.states, &s, sizeof(s));

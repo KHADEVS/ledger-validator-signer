@@ -1529,13 +1529,26 @@ def test_power_cut():
           "is ready" in emu.wait_screen(HOME))
     emu.stop()
 
-    # The mark of a first start: written once, on a page of its own, before the first state. A cut
-    # of that write leaves the page of states as the install left it.
+    # The mark: written once, on a page of its own, before the first write over a page of states
+    # that reads. A first write of that page, cut short, loses no started key; a cut of the mark's
+    # own write leaves the page of states as it was.
     once = page_of(clean, struct.pack("<I", 0x4B455953))
-    check("power cut: the mark of a first start has a page to itself", alone(once))
+    check("power cut: the mark has a page to itself", alone(once))
     for name, fill in fills:
-        emu = restart([once], fill, installed=[state_page])
-        check(f"power cut: the first start cut in the write of its mark, left {name}: the first screen is the "
+        emu = restart([once], fill)
+        check(f"power cut: the write of the mark cut, left {name}: the first screen is the usual one, and the "
+              "keys sign", "is ready" in emu.wait_screen(HOME, 10)
+              and votes(emu, key, (12, 13)) + votes(emu, witness, (21, 22)) == [0x9000] * 2)
+        if name != fills[-1][0]:
+            emu.stop()
+    _, sw, _ = ask(emu, RECORD, export)
+    emu.stop()
+    data = open(path, "rb").read()
+    check("power cut: the next write of the page of states writes the mark again",
+          sw == 0x9000 and data[once:once + 4] == struct.pack("<I", 0x4B455953))
+    for name, fill in fills:
+        emu = restart([state_page], fill, installed=[once])
+        check(f"power cut: the first write of the page of states cut, left {name}: the first screen is the "
               "usual one, and no derived key signs", "is ready" in emu.wait_screen(HOME, 10)
               and votes(emu, key, (12, 13)) + votes(emu, witness, (21, 22)) == [NOT_STARTED] * 2)
         if name != fills[-1][0]:
@@ -1544,11 +1557,19 @@ def test_power_cut():
     check("power cut: a press starts the key, from the record it kept",
           sw == 0x9000 and votes(emu, key, (11, 12), (12, 13)) == [SLASHABLE, 0x9000])
     emu.stop()
+    data = open(path, "rb").read()
+    check("power cut: a write over a page of states that did not read writes no mark", data[once:once + PAGE] == bytes(PAGE))
+    emu = Emulator(fresh=False)
+    sw = ask(emu, START, struct.pack(">I", witness))[1]
+    check("power cut: a second press starts another key", sw == 0x9000 and votes(emu, witness, (21, 22)) == [0x9000])
+    emu.stop()
     data = bytearray(open(path, "rb").read())
+    check("power cut: that write, over a page that read, wrote the mark first",
+          data[once:once + 4] == struct.pack("<I", 0x4B455953))
     data[state_page:state_page + PAGE] = b"\xff" * PAGE
     open(path, "wb").write(data)
     emu = Emulator(fresh=False)
-    check("power cut: that start wrote the mark: a page of states spoiled after it brings the warning",
+    check("power cut: a page of states spoiled after it brings the warning",
           emu.wait_screen(HOME, 10) == NEED_RECORDS and votes(emu, key, (13, 14)) == [NOT_STARTED])
     emu.stop()
 

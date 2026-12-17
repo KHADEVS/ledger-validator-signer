@@ -1,7 +1,8 @@
 #!/bin/sh
 # Checks the model of the record with TLC: Record.cfg must find nothing, each planted fault and
-# the code before the key states had their checksum must give two slashable messages, and
-# reach.cfg must reach a key that signs again after an update.
+# the code before the key states had their checksum must give two slashable messages, each fault
+# planted in the mark a first screen that says something untrue, and reach.cfg must reach a key
+# that signs again after an update.
 #
 #   sh formal/check.sh
 #
@@ -40,6 +41,12 @@ check() {
 check Record.cfg "Model checking completed. No error has been found."
 for fault in target_below no_source sign_first one_copy first_copy unchecked_sign unchecked_states; do
     check "fault-$fault.cfg" "Invariant Safe is violated"
+done
+for fault in mark_at_start no_mark; do
+    check "fault-$fault.cfg" "Invariant WarnsTrue is violated"
+done
+for fault in mark_after mark_on_states; do
+    check "fault-$fault.cfg" "Invariant WarnsCut is violated"
 done
 check reach.cfg "Invariant NotReached is violated"
 
